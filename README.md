@@ -1,3 +1,13 @@
+# 酷览 CoolLens
+
+<p align="center"><img src="C001APK/Resources/Assets.xcassets/AppIcon.appiconset/icon.png" alt="酷览 CoolLens 图标" width="128" /></p>
+
+酷览是基于 [AsrielXuwu/swift-c001apk](https://github.com/AsrielXuwu/swift-c001apk) 的独立个人维护分支，采用原创图标、独立应用标识 `com.godmiracle.coollens` 与本地阅读性能优化。保留原作者、上游贡献及 [AGPL-3.0 许可](LICENSE)。
+
+**发行状态：** 酷览目前尚未发布正式安装包。下方是原版 S001 的原始项目说明；其中截图、社区、原版应用源与下载地址均属于上游，不是酷览的发行信息。新包名不会自动继承原版应用数据。
+
+---
+
 <div align="center">
 
 <p align="center">
