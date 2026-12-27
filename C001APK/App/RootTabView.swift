@@ -234,10 +234,11 @@ public struct AppRouteDestinationView: View {
 
     public var body: some View {
         switch route {
-        case let .feed(id, initial, transitionID, scrollToComments):
+        case let .feed(id, initial, _, scrollToComments):
+            // 阅读详情统一使用 NavigationStack 的原生推入/返回转场。
+            // iOS 26 的内容区域返回由系统识别，避免缩放转场因入口不同而改变返回行为。
             FeedDetailView(feedID: id, initialFeed: initial, scrollToComments: scrollToComments)
                 .c001NativeTopBar()
-                .applyZoomTransition(sourceID: transitionID, in: zoomNamespace)
         case let .user(uid, initialUsername, initialAvatar, transitionID, initialTab):
             UserDetailView(uid: uid, initialUsername: initialUsername, initialAvatar: initialAvatar, initialTab: initialTab)
                 .c001NativeTopBar()

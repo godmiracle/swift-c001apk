@@ -8,6 +8,8 @@ public struct FeedDetailView: View {
 
     @Environment(AppState.self) private var appState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.layoutDirection) private var layoutDirection
+    @State private var pendingReadingReturn: Task<Void, Never>?
     @Environment(\.zoomNamespace) private var zoomNamespace
     @State private var viewModel: FeedDetailViewModel
     @State private var detailSeed = UUID().uuidString
@@ -159,12 +161,35 @@ public struct FeedDetailView: View {
             }
             Button("取消", role: .cancel) {}
         }
+        .onDisappear {
+            pendingReadingReturn?.cancel()
+            pendingReadingReturn = nil
+        }
         .task(id: feedID) {
             await viewModel.loadAll(appState: appState)
         }
         .onChange(of: appState.feedRefreshTrigger) { _, _ in
             handleFeedRefreshTrigger()
         }
+    }
+
+    private var readingReturnFallback: some Gesture {
+        DragGesture(minimumDistance: 18, coordinateSpace: .global)
+            .onEnded { value in
+                let dx = value.translation.width * (layoutDirection == .rightToLeft ? -1 : 1)
+                guard dx >= 88, dx > abs(value.translation.height) * 1.6,
+                      pendingReadingReturn == nil, let route = appState.activeTopRoute,
+                      case let .feed(id, _, _, _) = route, id == feedID else { return }
+                // 先让系统交互式返回完成；原页面已离开、打开新页或切换 Tab 时不再兜底。
+                let tab = appState.selectedTab
+                pendingReadingReturn = Task { @MainActor in
+                    defer { pendingReadingReturn = nil }
+                    try? await Task.sleep(for: .milliseconds(300))
+                    guard !Task.isCancelled, appState.selectedTab == tab,
+                          appState.activeTopRoute == route else { return }
+                    dismiss()
+                }
+            }
     }
 
     @ViewBuilder
@@ -323,6 +348,7 @@ public struct FeedDetailView: View {
                                         }
                                     )
                                     .applyZoomSource(id: "detail-bodylink-\(detailSeed)", in: zoomNamespace)
+                                    .simultaneousGesture(readingReturnFallback)
                                 }
                                 if let videoInfo = feed.videoInfo {
                                     FeedVideoCardView(video: videoInfo)
@@ -395,6 +421,7 @@ public struct FeedDetailView: View {
                                     }
                                 )
                                 .applyZoomSource(id: "detail-quotelink-\(detailSeed)", in: zoomNamespace)
+                                .simultaneousGesture(readingReturnFallback)
                             }
                             if !source.mediaItems.isEmpty {
                                 MediaGridView(items: source.mediaItems)
@@ -736,6 +763,7 @@ public struct FeedDetailView: View {
                         }
                     )
                     .applyZoomSource(id: "artlink-\(detailSeed)-\(part.id)", in: zoomNamespace)
+                    .simultaneousGesture(readingReturnFallback)
                 }
             case "image":
                 if !part.url.isEmpty {
@@ -966,33 +994,8 @@ public struct FeedDetailView: View {
                     .listRowInsets(EdgeInsets(top: 5, leading: 0, bottom: 5, trailing: 0))
                     .listRowSeparator(.hidden)
                     .listRowBackground(Color.clear)
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        Button {
-                            UIPasteboard.general.string = FeedHTMLParser.plainText(reply.message)
-                            appState.showToast("已复制评论")
-                        } label: {
-                            Label("复制", systemImage: "doc.on.doc")
-                        }
-                        .tint(.gray)
-
-                        Button {
-                            Task { await viewModel.toggleReplyLike(reply, appState: appState) }
-                        } label: {
-                            Label(reply.isLiked ? "取消赞" : "点赞", systemImage: reply.isLiked ? "hand.thumbsup.fill" : "hand.thumbsup")
-                        }
-                        .tint(.pink)
-
-                        Button {
-                            if appState.accounts.isLoggedIn {
-                                appState.composeMode = .replyToComment(targetID: reply.id, replyToName: reply.username)
-                            } else {
-                                appState.showLoginSheet = true
-                            }
-                        } label: {
-                            Label("回复", systemImage: "arrowshape.turn.up.left.fill")
-                        }
-                        .tint(.accentColor)
-                    }
+                    // 评论行不再注册竞争性的横向滑动手势。
+                    // 回复、点赞仍有行内按钮，复制仍保留在长按菜单中。
                     .onAppear {
                         ImagePipeline.shared.preheatReplies(normalReplies, from: index)
                         if normalReplies.count >= 6 && index >= normalReplies.count - 5 {
@@ -1243,6 +1246,7 @@ public struct FeedDetailView: View {
                     ) { link in
                         appState.openRawLink(link)
                     }
+                    .simultaneousGesture(readingReturnFallback)
 
                     if !reply.mediaItems.isEmpty {
                         MediaGridView(items: reply.mediaItems)
