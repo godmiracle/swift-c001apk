@@ -665,6 +665,27 @@ public enum FeedHTMLParser: Sendable {
         projection(for: html).text
     }
 
+    // 普通回复前缀中的可见字符不会被后续标签、表情或实体处理删除。
+    // 遇到这些分隔符立即回退原投影；不可见字符的定义仍与旧过滤完全一致。
+    static func containsVisibleText(_ html: String) -> Bool {
+        let whitespace = CharacterSet.whitespacesAndNewlines
+        for scalar in html.unicodeScalars {
+            switch scalar.value {
+            case 60, 91, 40, 38: // < [ ( &
+                return !plainText(html)
+                    .replacingOccurrences(of: "\u{200B}", with: "")
+                    .replacingOccurrences(of: "\u{FEFF}", with: "")
+                    .replacingOccurrences(of: "\u{00A0}", with: " ")
+                    .trimmingCharacters(in: whitespace).isEmpty
+            case 0x200B, 0xFEFF, 0x00A0:
+                continue
+            default:
+                if !whitespace.contains(scalar) { return true }
+            }
+        }
+        return false
+    }
+
     public static func isCoinOnlyReply(message: String, pics: [String]) -> Bool {
         guard pics.allSatisfy({ $0.isEmpty }) else { return false }
         // 表情 token 只来自原文左方括号/圆括号；实体解码在普通文本分支，

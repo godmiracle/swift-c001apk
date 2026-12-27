@@ -15,6 +15,10 @@ current=path.read_text()
 baseline=dst.joinpath("BaselineRaw.txt").read_text()
 dst.joinpath("Current.swift").write_text("import Foundation\n"+current[current.index("public enum RichTextToken"):])
 dst.joinpath("Baseline.swift").write_text("import Foundation\n"+baseline[baseline.index("public enum FeedHTMLParser:"):].replace("FeedHTMLParser","BaselineParser"))
+model=Path("Packages/CoolapkKit/Sources/CoolapkKit/Models/FeedModels.swift").read_text()
+start=model.index("    public var hasVisibleContent: Bool", model.index("public struct ReplyItem:"))
+end=model.index("\n    }",start)+len("\n    }")
+dst.joinpath("ReplyVisibility.swift").write_text("struct ReplyVisibilityFixture {\n    let message: String\n    let mediaItems: [Int]\n"+model[start:end]+"\n}\n")
 PY
 cat > "$work/Tests.swift" <<'SWIFT'
 import Foundation
@@ -33,9 +37,20 @@ import Foundation
         }
     }
 
+    static func baselineVisible(_ input: String) -> Bool {
+        !BaselineParser.plainText(input)
+            .replacingOccurrences(of: "\u{200B}", with: "")
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     static func parity(_ input: String) {
         let old = signature(BaselineParser.tokenize(input))
         let cold = signature(FeedHTMLParser.tokenize(input))
+        precondition(baselineVisible(input) == FeedHTMLParser.containsVisibleText(input), "visibility mismatch: \(input.debugDescription)")
+        precondition(ReplyVisibilityFixture(message: input, mediaItems: []).hasVisibleContent == baselineVisible(input))
+        precondition(ReplyVisibilityFixture(message: input, mediaItems: [1]).hasVisibleContent)
         let warm = signature(FeedHTMLParser.tokenize(input))
         precondition(BaselineParser.isCoinOnlyReply(message: input, pics: []) == FeedHTMLParser.isCoinOnlyReply(message: input, pics: []))
         precondition(BaselineParser.isCoinOnlyReply(message: input, pics: ["", "image"]) == FeedHTMLParser.isCoinOnlyReply(message: input, pics: ["", "image"]))
@@ -60,7 +75,7 @@ import Foundation
 
     static func main() {
         let pieces = [
-            "中a", "👨‍👩‍👧‍👦", "e\u{301}", "é", " ", "\r\n",
+            "中a", "👨‍👩‍👧‍👦", "e\u{301}", "é", " ", "\r\n", "\u{200B}", "\u{FEFF}", "\u{00A0}", "\u{2028}", "\u{202F}", "\u{3000}", "\u{200D}", "\u{0000}", "&nbsp;", "<br>",
             "&#91;酷币&#93;", "&lbrack;酷币&rbrack;", "&#40;酷币&#41;", "[酷币]", "[新币1分]", "&amp;", "&#39;", "&nbsp;", "&lt;b&gt;", "[", "]", "(", ")",
             "[酷币]", "(滑稽)", "(未知)", "[未收录]", "[<a>]", "[\n]",
             "[1234567890123456789]", "[12345678901234567890]",
@@ -73,7 +88,9 @@ import Foundation
         for p in pieces { parity(p) }
         for sample in ["", "x<q>y</q>z", "abc[\n]xyz", "a<b></b>b", "<b>a</b>b", "<i>abc[滑稽]xyz</i>",
                        "[1234567890123456789]end", String(repeating:"([x",count:1800),
-                       String(repeating:"<s>文字&amp;[滑稽]</s><br>",count:200)] { parity(sample) }
+                       String(repeating:"<s>文字&amp;[滑稽]</s><br>",count:200),
+                       "\u{200B}\u{FEFF}\u{00A0}\u{3000}", "\u{FEFF}\u{301}", "\u{200B}\u{301}",
+                       "<b>\u{200B}</b>", "<br>&nbsp;", "&lt;", "[酷币]", "    中文<br>", "  &nbsp;中文"] { parity(sample) }
         var rng: UInt64 = 20261227
         for _ in 0..<1500 {
             rng = rng &* 6364136223846793005 &+ 1
@@ -158,9 +175,22 @@ import Foundation
             return times.sorted()[2]
         }
         print(String(format: "普通回复500 冷酷币分类 baseline %.3fms / current %.3fms", coinMedian(true), coinMedian(false)))
+        func visibilityMedian(_ baseline: Bool) -> Double {
+            var times: [Double] = []
+            for round in 0..<5 {
+                let inputs = (0..<500).map { "可见回复 \(round)-\($0) 这是一条可见文本。<br>" }
+                let start = DispatchTime.now().uptimeNanoseconds
+                for message in inputs {
+                    precondition(baseline ? baselineVisible(message) : FeedHTMLParser.containsVisibleText(message))
+                }
+                times.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+            }
+            return times.sorted()[2]
+        }
+        print(String(format: "普通回复500 冷可见性 baseline %.3fms / current %.3fms", visibilityMedian(true), visibilityMedian(false)))
         print("PASS: exact cold/warm parity (1500 deterministic mixed cases + edge fixtures); bounded warm budget/dedup/cancellation/cache")
     }
 }
 SWIFT
-swiftc -O -swift-version 6 -D READING_TOKEN_TESTING "$work/Current.swift" "$work/Baseline.swift" "$work/Tests.swift" -o "$work/tests"
+swiftc -O -swift-version 6 -D READING_TOKEN_TESTING "$work/Current.swift" "$work/Baseline.swift" "$work/ReplyVisibility.swift" "$work/Tests.swift" -o "$work/tests"
 "$work/tests"

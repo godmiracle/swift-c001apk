@@ -360,12 +360,8 @@ public struct ReplyItem: Identifiable, Hashable, Sendable, Codable {
     }
 
     public var hasVisibleContent: Bool {
-        let stripped = FeedHTMLParser.plainText(message)
-            .replacingOccurrences(of: "\u{200B}", with: "")
-            .replacingOccurrences(of: "\u{FEFF}", with: "")
-            .replacingOccurrences(of: "\u{00A0}", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return !stripped.isEmpty || !mediaItems.isEmpty
+        // 媒体存在即有可见内容，不必为纯媒体回复解析文字。
+        !mediaItems.isEmpty || FeedHTMLParser.containsVisibleText(message)
     }
 
     public static func isValidReplyJSON(_ json: JSON) -> Bool {
