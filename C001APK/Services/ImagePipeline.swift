@@ -48,6 +48,27 @@ private struct ImagePrefetchBudget {
     }
 }
 
+// 单张图片的实际解码大小不能截断，否则 NSCache 会低估超大图的成本。
+private enum DecodedImageCacheCost {
+    static let maxItemBytes = 48 * 1024 * 1024
+
+    static func admittedCost(bytesPerRow: Int?, height: Int?, widthPoints: Double,
+                             heightPoints: Double, scale: Double, isHDR: Bool) -> Int? {
+        let estimate: Int
+        if let bytesPerRow, let height, bytesPerRow > 0, height > 0 {
+            let (bytes, overflow) = bytesPerRow.multipliedReportingOverflow(by: height)
+            guard !overflow else { return nil }
+            estimate = bytes
+        } else {
+            let bytes = widthPoints * heightPoints * scale * scale * (isHDR ? 8 : 4)
+            guard bytes.isFinite, bytes > 0, bytes <= Double(maxItemBytes) else { return nil }
+            estimate = Int(bytes.rounded(.up))
+        }
+        guard estimate <= maxItemBytes else { return nil }
+        return max(1024, estimate)
+    }
+}
+
 public actor ImagePipeline {
     public static let shared = ImagePipeline()
     private static let memoryStore = SyncImageMemoryStore()
@@ -742,10 +763,19 @@ public actor ImagePipeline {
             finalImage = prepared
         }
 
-        let cost = Int(finalImage.size.width * finalImage.size.height * finalImage.scale * finalImage.scale * 4)
-        let boundedCost = max(1024, min(cost, 48 * 1024 * 1024))
-        Self.memoryStore.images.setObject(finalImage, forKey: cacheKey as NSString, cost: boundedCost)
-        Self.memoryStore.latestByURL.setObject(finalImage, forKey: urlString as NSString, cost: boundedCost)
+        // 原图仍交给当前查看器；超过单图预算只跳过常驻内存缓存，不降质、不拒绝查看。
+        let cg = finalImage.cgImage
+        if let cost = DecodedImageCacheCost.admittedCost(
+            bytesPerRow: cg?.bytesPerRow,
+            height: cg?.height,
+            widthPoints: Double(finalImage.size.width),
+            heightPoints: Double(finalImage.size.height),
+            scale: Double(finalImage.scale),
+            isHDR: resolvedHDR
+        ) {
+            Self.memoryStore.images.setObject(finalImage, forKey: cacheKey as NSString, cost: cost)
+            Self.memoryStore.latestByURL.setObject(finalImage, forKey: urlString as NSString, cost: cost)
+        }
         return LoadedImageResult(image: finalImage, hasHDRGainMap: resolvedHDR, pixelSize: finalImage.size)
     }
 
