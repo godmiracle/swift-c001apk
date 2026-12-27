@@ -690,14 +690,27 @@ private struct MediaPageItemView: View {
                 loadedResult = cachedPreview
             }
 
+            let result: LoadedImageResult?
+            var rawGIF: Data? = nil
             if item.isGif {
-                gifData = await ImagePipeline.shared.fetchRawData(urlString: item.sourceUrl)
+                // 只对普通 GIF 阅读预览走有界首帧解码，原始 GIF 字节仍用于动画和保存。
+                gifData = nil
+                if let raw = await ImagePipeline.shared.fetchRawData(urlString: item.sourceUrl),
+                   let still = await AnimatedGIFView.decodeGIFStillInBackground(from: raw, maxPixelSize: 1400),
+                   !Task.isCancelled {
+                    rawGIF = raw
+                    result = LoadedImageResult(image: still, hasHDRGainMap: false, pixelSize: still.size)
+                } else {
+                    result = nil
+                }
+            } else {
+                result = await ImagePipeline.shared.loadImage(
+                    urlString: item.sourceUrl,
+                    maxPixelSize: nil,
+                    preferHDR: !disableHDR
+                )
             }
-            let result = await ImagePipeline.shared.loadImage(
-                urlString: item.sourceUrl,
-                maxPixelSize: nil,
-                preferHDR: !disableHDR
-            )
+            guard !Task.isCancelled else { return }
             if let result {
                 loadedResult = result
                 let detectedHDR = result.hasHDRGainMap || item.isHdr
@@ -714,6 +727,8 @@ private struct MediaPageItemView: View {
                 }
                 if !item.isGif {
                     await loadLiveVideoIfAvailable(hasHDR: detectedHDR)
+                } else if !Task.isCancelled {
+                    gifData = rawGIF
                 }
             } else if loadedResult == nil {
                 didFail = true
