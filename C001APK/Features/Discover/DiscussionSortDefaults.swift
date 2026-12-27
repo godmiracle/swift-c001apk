@@ -1,16 +1,2 @@
-/// 阅读页默认最新发布；不得把最新回复误当成最新发布。
-enum DiscussionSortDefaults {
-    static let latestPostID = "dateline_desc"
-
-    struct Option {
-        let id: String
-        let title: String
-        let subtitle: String
-    }
-
-    static func preferredIndex(_ options: [Option]) -> Int? {
-        options.firstIndex {
-            $0.id == latestPostID || $0.subtitle == latestPostID || $0.title == "最新发布"
-        } ?? options.indices.first
-    }
-}
+// 排序策略声明已移动到 DiscoverViews.swift 的 Discussion sort policy 区域。
+// 暂时保留此无代码文件，兼容曾经包含它的 XcodeGen 工程；避免更新后出现失踪文件错误。

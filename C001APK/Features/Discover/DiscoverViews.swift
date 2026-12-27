@@ -3,6 +3,27 @@ import SwiftUI
 import UIKit
 import WebKit
 
+// MARK: - Discussion sort policy
+
+/// 阅读页默认最新发布；不得把最新回复误当成最新发布。
+enum DiscussionSortDefaults {
+    static let latestPostID = "dateline_desc"
+
+    struct Option {
+        let id: String
+        let title: String
+        let subtitle: String
+    }
+
+    static func preferredIndex(_ options: [Option]) -> Int? {
+        options.firstIndex {
+            $0.id == latestPostID || $0.subtitle == latestPostID || $0.title == "最新发布"
+        } ?? options.indices.first
+    }
+}
+
+// MARK: - Choice chips
+
 private struct ChoiceChip: Identifiable, Hashable {
     let id: String
     let title: String
@@ -133,7 +154,11 @@ public struct TopicDetailView: View {
            let matched = options.first(where: { $0.id == chosenID }) {
             return matched
         }
-        return DiscussionSortDefaults.preferredIndex(options.map { .init(id: $0.id, title: $0.title, subtitle: $0.subtitle) }).map { options[$0] }
+        let sortOptions: [DiscussionSortDefaults.Option] = options.map { option in
+            DiscussionSortDefaults.Option(id: option.id, title: option.title, subtitle: option.subtitle)
+        }
+        guard let index = DiscussionSortDefaults.preferredIndex(sortOptions) else { return nil }
+        return options[index]
     }
 
     public var body: some View {
@@ -894,7 +919,11 @@ public struct ProductDetailView: View {
            let matched = options.first(where: { $0.id == chosenID }) {
             return matched
         }
-        return DiscussionSortDefaults.preferredIndex(options.map { .init(id: $0.id, title: $0.title, subtitle: $0.subtitle) }).map { options[$0] }
+        let sortOptions: [DiscussionSortDefaults.Option] = options.map { option in
+            DiscussionSortDefaults.Option(id: option.id, title: option.title, subtitle: option.subtitle)
+        }
+        guard let index = DiscussionSortDefaults.preferredIndex(sortOptions) else { return nil }
+        return options[index]
     }
 
     public var body: some View {
