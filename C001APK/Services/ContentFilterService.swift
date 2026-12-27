@@ -56,6 +56,9 @@ public final class ContentFilterService {
     }()
     private var evalRevision = 0
 
+    /// 派生阅读列表使用规则版本失效，启用状态另行纳入缓存键。
+    var presentationRevision: Int { evalRevision }
+
     public init() {
         let isEnabled = defaults.bool(forKey: Self.enabledKey)
         let savedLevel = FilterLevel(rawValue: defaults.string(forKey: Self.levelKey) ?? "") ?? .standard

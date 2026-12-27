@@ -7,8 +7,14 @@ import SwiftUI
 @Observable
 public final class FeedDetailViewModel {
     public let feedID: String
-    public var feed: FeedItem?
-    public var replies: [ReplyItem] = []
+    public var feed: FeedItem? {
+        didSet { replyPresentationRevision &+= 1 }
+    }
+    public var replies: [ReplyItem] = [] {
+        didSet { replyPresentationRevision &+= 1 }
+    }
+    private var replyPresentationRevision: UInt64 = 0
+    @ObservationIgnored private var replyPresentationCache = ReplyPresentationCache()
     public var answers: [HomeFeedRow] = []
     public var sortMode: ReplySortMode = .datelineDesc
     public var answerSortMode: AnswerSortMode = .defaultSort
@@ -34,6 +40,32 @@ public final class FeedDetailViewModel {
 
     private var currentReplyPage = 1
     private var currentAnswerPage = 1
+
+    func replyPresentation(for feed: FeedItem, appState: AppState) -> ReplyPresentation {
+        let key = ReplyPresentationKey(
+            dataRevision: replyPresentationRevision,
+            sort: sortMode.rawValue,
+            authorOnly: authorOnly,
+            foldCoins: appState.settings.foldCoinReplies,
+            blockedUsers: appState.blacklist.blockedUsers,
+            filterEnabled: appState.contentFilter.enabled,
+            filterRevision: appState.contentFilter.presentationRevision
+        )
+        // 读取依赖后再调用缓存；闭包只使用本轮快照及原有过滤规则。
+        let currentReplies = replies
+        let blocked = Set(key.blockedUsers)
+        let filter = appState.contentFilter
+        return replyPresentationCache.resolve(key) {
+            ReplyPresentation.make(replies: currentReplies, pinned: feed.topReplyRows,
+                                   pinFirst: key.sort == ReplySortMode.lastUpdateDesc.rawValue,
+                                   foldCoins: key.foldCoins) { reply in
+                reply.hasVisibleContent
+                    && !blocked.contains(reply.uid)
+                    && filter.match(reply: reply) == nil
+                    && (!key.authorOnly || reply.uid == feed.uid || reply.isAuthor)
+            }
+        }
+    }
 
     public enum AnswerSortMode: String, CaseIterable, Identifiable, Sendable {
         case defaultSort = "default"

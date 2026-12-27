@@ -909,12 +909,10 @@ public struct FeedDetailView: View {
 
     @ViewBuilder
     private func repliesSection(_ feed: FeedItem) -> some View {
-        let visibleReplies = orderedVisibleReplies(for: feed)
-        let coinOnlyReplies = appState.settings.foldCoinReplies
-            ? visibleReplies.filter { !$0.isTop && FeedHTMLParser.isCoinOnlyReply(message: $0.message, pics: $0.pics) }
-            : []
-        let coinIDs = Set(coinOnlyReplies.map(\.id))
-        let normalReplies = visibleReplies.filter { !coinIDs.contains($0.id) }
+        let presentation = viewModel.replyPresentation(for: feed, appState: appState)
+        let visibleReplies = presentation.visible
+        let coinOnlyReplies = presentation.coins
+        let normalReplies = presentation.normal
 
         if !coinOnlyReplies.isEmpty {
             DisclosureGroup("已折叠 \(coinOnlyReplies.count) 条酷币表情评论", isExpanded: $viewModel.isCoinRepliesExpanded) {
@@ -1342,53 +1340,6 @@ public struct FeedDetailView: View {
             .c001NestedSurface(cornerRadius: 16)
         }
         .buttonStyle(.plain)
-    }
-
-    private func orderedVisibleReplies(for feed: FeedItem) -> [ReplyItem] {
-        let passesFilter: (ReplyItem) -> Bool = { reply in
-            reply.hasVisibleContent
-                && !appState.blacklist.isUserBlocked(reply.uid)
-                && appState.contentFilter.match(reply: reply) == nil
-                && (!viewModel.authorOnly || reply.uid == feed.uid || reply.isAuthor)
-        }
-
-        let pinnedIDSet = Set(feed.topReplyRows.map(\.id))
-        let filteredReplies = viewModel.replies.filter(passesFilter).map { item -> ReplyItem in
-            guard pinnedIDSet.contains(item.id), !item.isTop else { return item }
-            var copy = item
-            copy.isTop = true
-            return copy
-        }
-
-        guard viewModel.sortMode == .lastUpdateDesc else {
-            return filteredReplies
-        }
-
-        let replyByID = Dictionary(filteredReplies.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        var pinnedReplies: [ReplyItem] = []
-        var seenPinnedIDs: Set<String> = []
-
-        for topReply in feed.topReplyRows where passesFilter(topReply) {
-            if seenPinnedIDs.insert(topReply.id).inserted {
-                if var synced = replyByID[topReply.id] {
-                    synced.isTop = true
-                    pinnedReplies.append(synced)
-                } else {
-                    var pinned = topReply
-                    pinned.isTop = true
-                    pinnedReplies.append(pinned)
-                }
-            }
-        }
-
-        for reply in filteredReplies where reply.isTop {
-            if seenPinnedIDs.insert(reply.id).inserted {
-                pinnedReplies.append(reply)
-            }
-        }
-
-        let remainingReplies = filteredReplies.filter { !seenPinnedIDs.contains($0.id) }
-        return pinnedReplies + remainingReplies
     }
 
     private func badgeLabel(_ text: String, color: Color) -> some View {
