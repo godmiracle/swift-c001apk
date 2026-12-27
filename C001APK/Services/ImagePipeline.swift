@@ -225,9 +225,15 @@ public actor ImagePipeline {
         guard index + 1 < upper else { return }
         var avatarURLs: [String] = []
         var mediaURLs: [String] = []
+        var readingTexts: [String] = []
         for row in rows[(index + 1)..<upper] {
             switch row {
             case let .feed(feed):
+                // 纯文本解析独立预热（不依赖图片是否存在），只取当前窗口内有限候选。
+                for value in [feed.message, feed.messageTitle, feed.sourceFeed?.message ?? ""]
+                    where !value.isEmpty && readingTexts.count < 12 {
+                    readingTexts.append(value)
+                }
                 if !feed.avatar.isEmpty { avatarURLs.append(feed.avatar) }
                 if let firstThumb = feed.mediaItems.first?.thumbnailUrl, !firstThumb.isEmpty {
                     mediaURLs.append(firstThumb)
@@ -243,6 +249,7 @@ public actor ImagePipeline {
                 break
             }
         }
+        FeedHTMLParser.preheatTokens(readingTexts)
         guard !avatarURLs.isEmpty || !mediaURLs.isEmpty else { return }
         Task(priority: .background) {
             if !avatarURLs.isEmpty {
@@ -260,18 +267,22 @@ public actor ImagePipeline {
         guard start < upper else { return }
         var avatarURLs: [String] = []
         var mediaURLs: [String] = []
+        var readingTexts: [String] = []
         for reply in replies[start..<upper] {
+            if !reply.message.isEmpty && readingTexts.count < 12 { readingTexts.append(reply.message) }
             if !reply.avatar.isEmpty { avatarURLs.append(reply.avatar) }
             if let firstThumb = reply.mediaItems.first?.thumbnailUrl, !firstThumb.isEmpty {
                 mediaURLs.append(firstThumb)
             }
             for sub in reply.nested.prefix(2) {
+                if !sub.message.isEmpty && readingTexts.count < 12 { readingTexts.append(sub.message) }
                 if !sub.avatar.isEmpty { avatarURLs.append(sub.avatar) }
                 if let subThumb = sub.mediaItems.first?.thumbnailUrl, !subThumb.isEmpty {
                     mediaURLs.append(subThumb)
                 }
             }
         }
+        FeedHTMLParser.preheatTokens(readingTexts)
         guard !avatarURLs.isEmpty || !mediaURLs.isEmpty else { return }
         Task(priority: .background) {
             if !avatarURLs.isEmpty {
