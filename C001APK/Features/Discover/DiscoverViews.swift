@@ -69,15 +69,15 @@ public struct TopicDetailView: View {
     }
 
     private let fallbackSortOptions: [HomeSection] = [
+        HomeSection(id: DiscussionSortDefaults.latestPostID, title: "最新发布", subtitle: DiscussionSortDefaults.latestPostID, url: "", style: ""),
         HomeSection(id: "lastupdate_desc", title: "最新回复", subtitle: "lastupdate_desc", url: "", style: ""),
-        HomeSection(id: "dateline_desc", title: "最新发布", subtitle: "dateline_desc", url: "", style: ""),
         HomeSection(id: "popular", title: "热门", subtitle: "popular", url: "", style: "")
     ]
 
     private let singleDefaultTopicTab = HomeSection(
         id: "all_topic_feeds",
         title: "讨论",
-        subtitle: "lastupdate_desc",
+        subtitle: DiscussionSortDefaults.latestPostID,
         url: "",
         style: ""
     )
@@ -133,7 +133,7 @@ public struct TopicDetailView: View {
            let matched = options.first(where: { $0.id == chosenID }) {
             return matched
         }
-        return options.first
+        return DiscussionSortDefaults.preferredIndex(options.map { .init(id: $0.id, title: $0.title, subtitle: $0.subtitle) }).map { options[$0] }
     }
 
     public var body: some View {
@@ -655,7 +655,7 @@ public struct TopicDetailView: View {
             if let chosenSort, !chosenSort.url.isEmpty {
                 fetched = try await API.linkFeed(link: chosenSort.url, page: 1)
             } else {
-                let listType = chosenSort?.id ?? "lastupdate_desc"
+                let listType = chosenSort?.id ?? DiscussionSortDefaults.latestPostID
                 fetched = try await API.topicTabFeeds(
                     tag: activeTag,
                     topicID: topic?.id,
@@ -699,7 +699,7 @@ public struct TopicDetailView: View {
         if let chosenSort, !chosenSort.url.isEmpty {
             fetched = try? await API.linkFeed(link: chosenSort.url, page: next)
         } else {
-            let listType = chosenSort?.id ?? "lastupdate_desc"
+            let listType = chosenSort?.id ?? DiscussionSortDefaults.latestPostID
             fetched = try? await API.topicTabFeeds(
                 tag: activeTag,
                 topicID: topic?.id,
@@ -817,8 +817,8 @@ public struct ProductDetailView: View {
     ]
 
     private let fallbackSortOptions: [HomeSection] = [
+        HomeSection(id: DiscussionSortDefaults.latestPostID, title: "最新发布", subtitle: DiscussionSortDefaults.latestPostID, url: "", style: ""),
         HomeSection(id: "lastupdate_desc", title: "最新回复", subtitle: "lastupdate_desc", url: "", style: ""),
-        HomeSection(id: "dateline_desc", title: "最新发布", subtitle: "dateline_desc", url: "", style: ""),
         HomeSection(id: "popular", title: "热门讨论", subtitle: "popular", url: "", style: "")
     ]
 
@@ -894,7 +894,7 @@ public struct ProductDetailView: View {
            let matched = options.first(where: { $0.id == chosenID }) {
             return matched
         }
-        return options.first
+        return DiscussionSortDefaults.preferredIndex(options.map { .init(id: $0.id, title: $0.title, subtitle: $0.subtitle) }).map { options[$0] }
     }
 
     public var body: some View {
@@ -1616,7 +1616,7 @@ public struct ProductDetailView: View {
         hasMoreByTab[tabID] = true
         let chosenSort = selectedSortOption(for: tabID)
         let tabURL: String? = (apiTabs.isEmpty || tabID == "all_product_feeds") ? nil : tabID
-        let sort = chosenSort?.id ?? "lastupdate_desc"
+        let sort = chosenSort?.id ?? DiscussionSortDefaults.latestPostID
         do {
             let fetched: [HomeFeedRow]
             if let chosenSort, !chosenSort.url.isEmpty {
@@ -1663,7 +1663,7 @@ public struct ProductDetailView: View {
         let next = (pageByTab[tabID] ?? 1) + 1
         let chosenSort = selectedSortOption(for: tabID)
         let tabURL: String? = (apiTabs.isEmpty || tabID == "all_product_feeds") ? nil : tabID
-        let sort = chosenSort?.id ?? "lastupdate_desc"
+        let sort = chosenSort?.id ?? DiscussionSortDefaults.latestPostID
         let fetched: [HomeFeedRow]?
         if let chosenSort, !chosenSort.url.isEmpty {
             fetched = try? await API.linkFeed(link: chosenSort.url, page: next)
@@ -1758,7 +1758,7 @@ public struct AppDetailView: View {
     @State private var transitionSeed = UUID().uuidString
     @State private var app: AppItem?
     @State private var comments: [HomeFeedRow] = []
-    @State private var sortMode = "lastupdate_desc"
+    @State private var sortMode = DiscussionSortDefaults.latestPostID
     @State private var hasLoaded = false
     @State private var isLoading = true
     @State private var isLoadingMore = false
@@ -1949,8 +1949,8 @@ public struct AppDetailView: View {
                     .accessibilityLabel("搜索应用")
 
                     let sortOptions: [(id: String, title: String)] = [
+                        (DiscussionSortDefaults.latestPostID, "最新发布"),
                         ("lastupdate_desc", "最近回复"),
-                        ("dateline_desc", "最新发布"),
                         ("popular", "热度排序")
                     ]
                     Menu {
