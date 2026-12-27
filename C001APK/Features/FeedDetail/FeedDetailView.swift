@@ -162,6 +162,7 @@ public struct FeedDetailView: View {
             Button("取消", role: .cancel) {}
         }
         .onDisappear {
+            viewModel.cancelReplyReads(preservingCommittedPage: true)
             pendingReadingReturn?.cancel()
             pendingReadingReturn = nil
         }

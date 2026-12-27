@@ -329,17 +329,15 @@ public struct ZoomableImageScrollView: UIViewRepresentable {
             let currentHash = animatedGIFData.hashValue
             if context.coordinator.lastGIFDataHash != currentHash {
                 context.coordinator.lastGIFDataHash = currentHash
-                if context.coordinator.imageView?.image == nil, let image {
-                    context.coordinator.imageView?.image = image
-                }
+                // 新内容到达时先释放旧动画帧，保留已加载的静态预览图。
+                context.coordinator.imageView?.image = image
                 let coordinator = context.coordinator
                 coordinator.decodeTask?.cancel()
                 let rawData = animatedGIFData
-                coordinator.decodeTask = Task {
-                    let decoded = await Task.detached(priority: .userInitiated) {
-                        AnimatedGIFView.decodeAnimatedGIF(from: rawData, maxPixelSize: 1400) ?? UIImage(data: rawData)
-                    }.value
+                coordinator.decodeTask = Task { [weak coordinator] in
+                    let decoded = await AnimatedGIFView.decodeAnimatedGIFInBackground(from: rawData, maxPixelSize: 1400)
                     guard !Task.isCancelled,
+                          let coordinator,
                           let decoded,
                           coordinator.lastGIFDataHash == currentHash,
                           let imageView = coordinator.imageView,
@@ -352,13 +350,15 @@ public struct ZoomableImageScrollView: UIViewRepresentable {
                     }
                     scrollView.setNeedsLayout()
                 }
+            } else if context.coordinator.imageView?.image == nil, let image {
+                context.coordinator.imageView?.image = image
             }
             return
         }
 
         context.coordinator.decodeTask?.cancel()
         context.coordinator.decodeTask = nil
-        context.coordinator.lastGIFDataHash = 0
+        context.coordinator.lastGIFDataHash = nil
         if context.coordinator.imageView?.image !== image {
             let wasAtRestScale = abs(uiView.zoomScale - uiView.minimumZoomScale) < 0.01
             context.coordinator.imageView?.image = image
@@ -380,7 +380,7 @@ public struct ZoomableImageScrollView: UIViewRepresentable {
     public static func dismantleUIView(_ uiView: ZoomContainerScrollView, coordinator: Coordinator) {
         coordinator.decodeTask?.cancel()
         coordinator.decodeTask = nil
-        coordinator.lastGIFDataHash = 0
+        coordinator.lastGIFDataHash = nil
         coordinator.hideAndResetLiveVideo(teardownPlayer: true)
         coordinator.imageView?.image = nil
     }
@@ -394,7 +394,7 @@ public struct ZoomableImageScrollView: UIViewRepresentable {
         var onSingleTap: () -> Void
         var onLiveReadyToDisplay: (() -> Void)?
         var onLivePlaybackEnded: (() -> Void)?
-        var lastGIFDataHash: Int = 0
+        var lastGIFDataHash: Int?
         var decodeTask: Task<Void, Never>?
 
         private var livePlayer: AVPlayer?

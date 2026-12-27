@@ -362,6 +362,35 @@ public enum RichTextToken: Hashable, Sendable {
     case newline
 }
 
+// 本地阅读预热是可丢弃工作：一条串行解析队列，包含执行中的等待项均计入预算。
+struct RichTextWarmBudget {
+    let itemLimit: Int
+    let byteLimit: Int
+    private(set) var generation: UInt64 = 0
+    private var reserved: [Data: UInt64] = [:]
+    private(set) var byteCount = 0
+    var count: Int { reserved.count }
+
+    mutating func reserve(_ key: Data) -> UInt64? {
+        guard !key.isEmpty, reserved[key] == nil,
+              count < itemLimit, key.count <= byteLimit - byteCount else { return nil }
+        reserved[key] = generation
+        byteCount += key.count
+        return generation
+    }
+
+    mutating func release(_ key: Data, generation ticket: UInt64) {
+        guard reserved[key] == ticket else { return }
+        reserved.removeValue(forKey: key)
+        byteCount -= key.count
+    }
+
+    mutating func cancelPending() {
+        // 失效不立即释放名额，已排队任务结束时才释放，防止连续清理放大队列。
+        generation &+= 1
+    }
+}
+
 /// Platform-independent HTML parser for Coolapk dynamic/comment messages.
 public enum FeedHTMLParser: Sendable {
     public static let knownParenEmojiTokens: Set<String> = [
@@ -377,7 +406,128 @@ public enum FeedHTMLParser: Sendable {
         "(黑头瞪眼)", "(黑头高兴)", "(黑线)"
     ]
 
+    private final class TokenBox: NSObject {
+        let values: [RichTextToken]
+        init(_ values: [RichTextToken]) { self.values = values }
+    }
+
+    // 仅保存值类型解析结果，不包含 UIKit 对象或页面状态；NSCache 的限制为软上限。
+    private final class TokenStore: @unchecked Sendable {
+        static let maximumInputBytes = 32 * 1024
+        private let cache: NSCache<NSData, TokenBox> = {
+            let cache = NSCache<NSData, TokenBox>()
+            cache.countLimit = 256
+            cache.totalCostLimit = 4 * 1024 * 1024
+            return cache
+        }()
+        private let lock = NSLock()
+        private var budget = RichTextWarmBudget(itemLimit: 12, byteLimit: 192 * 1024)
+        private let queue = DispatchQueue(label: "reading.rich-text.preheat", qos: .utility)
+
+        private func key(for html: String) -> Data? {
+            guard !html.isEmpty, html.utf8.count <= Self.maximumInputBytes else { return nil }
+            // UTF-8 字节作键，规范等价的不同 Unicode 原文不会误命中。
+            return Data(html.utf8)
+        }
+
+        func tokens(for html: String) -> [RichTextToken] {
+            guard let key = key(for: html) else { return FeedHTMLParser.parseUncached(html) }
+            if let cached = cache.object(forKey: key as NSData) { return cached.values }
+            let generation = lock.withLock { budget.generation }
+            // 可见内容不能等待预热或显示占位文本，同步冷回退仍保证第一次就完整准确。
+            let values = FeedHTMLParser.parseUncached(html)
+            insert(values, key: key, generation: generation)
+            return values
+        }
+
+        @discardableResult
+        func preheat(_ htmls: [String]) -> Int {
+            var admitted = 0
+            for html in htmls.prefix(12) {
+                guard let key = key(for: html) else { continue }
+                let ticket = lock.withLock {
+                    guard cache.object(forKey: key as NSData) == nil else { return nil as UInt64? }
+                    return budget.reserve(key)
+                }
+                guard let ticket else { continue }
+                admitted += 1
+                queue.async { [self] in
+                    defer { lock.withLock { budget.release(key, generation: ticket) } }
+                    let eligible = lock.withLock {
+                        budget.generation == ticket && cache.object(forKey: key as NSData) == nil
+                    }
+                    guard eligible else { return }
+                    let values = FeedHTMLParser.parseUncached(html)
+                    insert(values, key: key, generation: ticket)
+                }
+            }
+            return admitted
+        }
+
+        private func insert(_ values: [RichTextToken], key: Data, generation: UInt64) {
+            // 为原文、分配及每个值估算成本；异常长文仍正常解析，但不进入有限缓存。
+            var cost = key.count + 128
+            for token in values {
+                cost += 96
+                switch token {
+                case let .text(text, _, _, _, link): cost += text.utf8.count + (link?.utf8.count ?? 0)
+                case let .emoji(name): cost += name.utf8.count
+                case .newline: break
+                }
+                if cost > 256 * 1024 { return }
+            }
+            lock.withLock {
+                guard budget.generation == generation else { return }
+                cache.setObject(TokenBox(values), forKey: key as NSData, cost: cost)
+            }
+        }
+
+        func purge() {
+            lock.withLock {
+                budget.cancelPending()
+                cache.removeAllObjects()
+            }
+        }
+
+#if READING_TOKEN_TESTING
+        // 仅独立纯逻辑验收编译使用；App 不提供等待后台预热的阻塞入口。
+        func waitForPreheatForTests() { queue.sync {} }
+        func isCachedForTests(_ html: String) -> Bool {
+            guard let key = key(for: html) else { return false }
+            return cache.object(forKey: key as NSData) != nil
+        }
+        func pendingForTests() -> (Int, Int) { lock.withLock { (budget.count, budget.byteCount) } }
+#endif
+    }
+
+    private static let tokenStore = TokenStore()
+
     public static func tokenize(_ html: String) -> [RichTextToken] {
+        tokenStore.tokens(for: html)
+    }
+
+    /// 可见内容从不等待此任务；高速滑动时超过预算、重复或缓存命中的文本直接跳过。
+    @discardableResult
+    public static func preheatTokens(_ htmls: [String]) -> Int {
+        tokenStore.preheat(htmls)
+    }
+
+    public static func purgeTokenCache() {
+        tokenStore.purge()
+    }
+
+#if READING_TOKEN_TESTING
+    static func waitForTokenPreheatForTests() { tokenStore.waitForPreheatForTests() }
+    static func isTokenCachedForTests(_ html: String) -> Bool { tokenStore.isCachedForTests(html) }
+    static func tokenPendingForTests() -> (Int, Int) { tokenStore.pendingForTests() }
+#endif
+
+    private static func parseUncached(_ html: String) -> [RichTextToken] {
+        // 大部分短回复没有标签或表情，直接解实体，避免逐字遍历 Character。
+        if !html.utf8.contains(where: { $0 == 60 || $0 == 91 || $0 == 40 }) {
+            let decoded = decodeEntities(html)
+            return decoded.isEmpty ? [] : [.text(decoded, bold: false, italic: false, strike: false, link: nil)]
+        }
         var tokens: [RichTextToken] = []
         var boldDepth = 0
         var italicDepth = 0
@@ -385,31 +535,49 @@ public enum FeedHTMLParser: Sendable {
         var linkURL: String?
         var index = html.startIndex
 
+        // 将相同样式的片段累积到可变缓冲，避免重复拼接上一整段字符串形成二次复杂度。
+        var pendingText = ""
+        var pendingBold = false
+        var pendingItalic = false
+        var pendingStrike = false
+        var pendingLink: String?
+
+        func flushText() {
+            guard !pendingText.isEmpty else { return }
+            tokens.append(.text(pendingText, bold: pendingBold, italic: pendingItalic,
+                                strike: pendingStrike, link: pendingLink))
+            pendingText = ""
+        }
+
         func appendText(_ raw: String) {
             let decoded = decodeEntities(raw)
             guard !decoded.isEmpty else { return }
             let bold = boldDepth > 0
             let italic = italicDepth > 0
             let strike = strikeDepth > 0
-            if let last = tokens.last,
-               case let .text(prev, pBold, pItalic, pStrike, pLink) = last,
-               pBold == bold, pItalic == italic, pStrike == strike, pLink == linkURL {
-                tokens[tokens.count - 1] = .text(
-                    prev + decoded,
-                    bold: bold,
-                    italic: italic,
-                    strike: strike,
-                    link: linkURL
-                )
-            } else {
-                tokens.append(.text(
-                    decoded,
-                    bold: bold,
-                    italic: italic,
-                    strike: strike,
-                    link: linkURL
-                ))
+            if !pendingText.isEmpty,
+               pendingBold != bold || pendingItalic != italic || pendingStrike != strike || pendingLink != linkURL {
+                flushText()
             }
+            if pendingText.isEmpty {
+                pendingBold = bold
+                pendingItalic = italic
+                pendingStrike = strike
+            }
+            // 原实现合并时采用当前链接值；即便两个 Unicode 规范等价的链接字节不同也保留该行为。
+            pendingLink = linkURL
+            pendingText.append(contentsOf: decoded)
+        }
+
+        // 表情有效距离原本就 <= 20；只查看这段窗口，避免很多未闭合左括号反复扫到末尾。
+        func closingEmojiDelimiter(_ delimiter: Character, from start: String.Index) -> String.Index? {
+            var cursor = html.index(after: start)
+            for _ in 1...20 {
+                guard cursor < html.endIndex else { return nil }
+                if html[cursor] == delimiter { return cursor }
+                cursor = html.index(after: cursor)
+            }
+            return nil
         }
 
         while index < html.endIndex {
@@ -429,15 +597,18 @@ public enum FeedHTMLParser: Sendable {
                     strikeDepth: &strikeDepth,
                     linkURL: &linkURL
                 )
-                if needsNewline { tokens.append(.newline) }
+                if needsNewline {
+                    flushText()
+                    tokens.append(.newline)
+                }
                 continue
             }
 
             if ch == "[" {
-                if let close = html[index...].firstIndex(of: "]"),
-                   html.distance(from: index, to: close) <= 20 {
+                if let close = closingEmojiDelimiter("]", from: index) {
                     let name = String(html[index...close])
                     if name.count >= 3 && !name.contains("\n") && !name.contains("<") {
+                        flushText()
                         tokens.append(.emoji(name: name))
                         index = html.index(after: close)
                         continue
@@ -446,10 +617,10 @@ public enum FeedHTMLParser: Sendable {
             }
 
             if ch == "(" {
-                if let close = html[index...].firstIndex(of: ")"),
-                   html.distance(from: index, to: close) <= 20 {
+                if let close = closingEmojiDelimiter(")", from: index) {
                     let name = String(html[index...close])
                     if knownParenEmojiTokens.contains(name) {
+                        flushText()
                         tokens.append(.emoji(name: name))
                         index = html.index(after: close)
                         continue
@@ -464,6 +635,7 @@ public enum FeedHTMLParser: Sendable {
             appendText(String(html[index..<end]))
             index = end
         }
+        flushText()
         return tokens
     }
 
@@ -493,8 +665,32 @@ public enum FeedHTMLParser: Sendable {
         projection(for: html).text
     }
 
+    // 普通回复前缀中的可见字符不会被后续标签、表情或实体处理删除。
+    // 遇到这些分隔符立即回退原投影；不可见字符的定义仍与旧过滤完全一致。
+    static func containsVisibleText(_ html: String) -> Bool {
+        let whitespace = CharacterSet.whitespacesAndNewlines
+        for scalar in html.unicodeScalars {
+            switch scalar.value {
+            case 60, 91, 40, 38: // < [ ( &
+                return !plainText(html)
+                    .replacingOccurrences(of: "\u{200B}", with: "")
+                    .replacingOccurrences(of: "\u{FEFF}", with: "")
+                    .replacingOccurrences(of: "\u{00A0}", with: " ")
+                    .trimmingCharacters(in: whitespace).isEmpty
+            case 0x200B, 0xFEFF, 0x00A0:
+                continue
+            default:
+                if !whitespace.contains(scalar) { return true }
+            }
+        }
+        return false
+    }
+
     public static func isCoinOnlyReply(message: String, pics: [String]) -> Bool {
         guard pics.allSatisfy({ $0.isEmpty }) else { return false }
+        // 表情 token 只来自原文左方括号/圆括号；实体解码在普通文本分支，
+        // 不会再解析为表情。无候选的普通回复不需要创建完整投影及缓存。
+        guard message.utf8.contains(where: { $0 == 91 || $0 == 40 }) else { return false }
         return projection(for: message).coinOnly
     }
 

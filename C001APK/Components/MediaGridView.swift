@@ -1233,13 +1233,225 @@ private struct MediaShareFileItem: Identifiable {
     let url: URL
 }
 
+// MARK: - Bounded GIF frame decoder
+
+/// 仅使用公开 ImageIO API。抽样时间轴与解码预算独立于 UIKit，便于用本地 GIF 做回归。
+/// 字节预算针对保留的 CGImage 像素缓冲区；框架额外开销与解码临时缓冲区不计入此值。
+enum BoundedGIFFrameDecoder {
+    static let maxAnimationFrames = 90
+    static let maxRetainedBytes = 32 * 1024 * 1024
+    static let maxInputBytes = 32 * 1024 * 1024
+    static let maxSourcePixels = 16 * 1024 * 1024
+    static let maxSourceFrames = 4096
+    static let maxThumbnailSide = 1400
+
+    struct Sequence {
+        let frames: [CGImage]
+        let duration: TimeInterval
+        let retainedBytes: Int
+    }
+
+    static func decodedBytes(_ frame: CGImage) -> Int? {
+        let (bytes, overflow) = frame.bytesPerRow.multipliedReportingOverflow(by: frame.height)
+        guard !overflow, bytes > 0 else { return nil }
+        return bytes
+    }
+
+    static func sourceDimensionsAreSafe(width: Int, height: Int) -> Bool {
+        guard width > 0, height > 0 else { return false }
+        let (pixels, overflow) = width.multipliedReportingOverflow(by: height)
+        return !overflow && pixels <= maxSourcePixels
+    }
+
+    static func normalizedDelay(_ delay: TimeInterval?) -> TimeInterval {
+        // 保留旧实现对极短延时的处理；GIF 无延时或损坏元数据使用 0.1 秒。
+        guard let delay, delay.isFinite, delay > 0 else { return 0.1 }
+        return delay < 0.02 ? 0.08 : min(delay, 655.35)
+    }
+
+    /// UIImage 动画各槽位时长相同，因此按完整时间轴等间隔抽样，而不是按原始帧数跳帧。
+    /// 连续槽位命中同一原始帧时复用该解码图片；持续时间为所有原始帧的延时之和。
+    static func sampleIndices(durations: [TimeInterval]) -> [Int] {
+        guard !durations.isEmpty else { return [] }
+        let total = durations.reduce(0, +)
+        guard total.isFinite, total > 0, let shortest = durations.min(), shortest > 0 else { return [] }
+        let slotCount = min(maxAnimationFrames, max(durations.count, Int(min(Double(maxAnimationFrames), (total / shortest).rounded(.up)))))
+        var frameIndex = 0
+        var frameEnd = durations[0]
+        return (0..<slotCount).map { slot in
+            let time = total * Double(slot) / Double(slotCount)
+            while frameIndex + 1 < durations.count, time >= frameEnd {
+                frameIndex += 1
+                frameEnd += durations[frameIndex]
+            }
+            return frameIndex
+        }
+    }
+
+    private static func dimensions(_ props: [CFString: Any]?) -> (width: Int, height: Int)? {
+        guard let width = props?[kCGImagePropertyPixelWidth] as? NSNumber,
+              let height = props?[kCGImagePropertyPixelHeight] as? NSNumber else { return nil }
+        return (width.intValue, height.intValue)
+    }
+
+    /// 先根据 32 位像素及行对齐预留空间估算尺寸，再以实际 bytesPerRow × height 守住硬上限。
+    static func thumbnailSide(width: Int, height: Int, requested: Int, perFrameBudget: Int) -> Int {
+        let maxDimension = max(width, height)
+        guard maxDimension > 0, perFrameBudget > 0 else { return 0 }
+        let aspect = Double(min(width, height)) / Double(maxDimension)
+        var low = 1
+        var high = min(maxThumbnailSide, maxDimension, max(1, requested))
+        var result = 0
+        while low <= high {
+            let candidate = low + (high - low) / 2
+            let shortSide = max(1, Int((Double(candidate) * aspect).rounded(.up)))
+            // 最坏方向下每行对齐额外保留 256 字节。
+            let bytes = (shortSide * 4 + 256) * candidate
+            if bytes <= perFrameBudget {
+                result = candidate
+                low = candidate + 1
+            } else {
+                high = candidate - 1
+            }
+        }
+        return result
+    }
+
+    static func decode(from data: Data, maxPixelSize: Int, firstFrameOnly: Bool = false, isCancelled: () -> Bool) -> Sequence? {
+        guard !isCancelled(), !data.isEmpty, data.count <= maxInputBytes,
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+        let count = CGImageSourceGetCount(source)
+        guard count > 0 else { return nil }
+
+        let globalDimensions = dimensions(CGImageSourceCopyProperties(source, nil) as? [CFString: Any])
+        let firstDimensions = dimensions(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+        guard let canvas = globalDimensions ?? firstDimensions,
+              sourceDimensionsAreSafe(width: canvas.width, height: canvas.height) else { return nil }
+        if let firstDimensions, !sourceDimensionsAreSafe(width: firstDimensions.width, height: firstDimensions.height) {
+            return nil
+        }
+
+        // 所有回退都使用缩略图；严禁因缩略图解码失败而回退全分辨率 CGImage 或 UIImage(data:)。
+        func frame(at index: Int, side: Int, byteBudget: Int) -> CGImage? {
+            guard side > 0, byteBudget > 0, !isCancelled() else { return nil }
+            var target = side
+            for _ in 0..<3 {
+                guard !isCancelled(), target > 0 else { return nil }
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: target,
+                    kCGImageSourceShouldCacheImmediately: true
+                ]
+                let decoded = autoreleasepool {
+                    CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary)
+                }
+                guard let decoded, let cost = decodedBytes(decoded), !isCancelled() else { return nil }
+                if cost <= byteBudget,
+                   max(decoded.width, decoded.height) <= target {
+                    return decoded
+                }
+                // 实际缓冲格式/行对齐与估算不一致时缩小重试；不把超预算帧保留到结果。
+                let ratio = min(0.9, sqrt(Double(byteBudget) / Double(cost)) * 0.9)
+                target = min(target - 1, Int(Double(target) * ratio))
+            }
+            return nil
+        }
+
+        func stillFrame() -> Sequence? {
+            let side = thumbnailSide(width: canvas.width, height: canvas.height,
+                                     requested: maxPixelSize, perFrameBudget: maxRetainedBytes)
+            guard let image = frame(at: 0, side: side, byteBudget: maxRetainedBytes),
+                  let cost = decodedBytes(image) else { return nil }
+            return Sequence(frames: [image], duration: 0, retainedBytes: cost)
+        }
+
+        // 畸形/超长 GIF 不扫描无界元数据，保留安全的首帧显示。
+        guard !firstFrameOnly, count > 1, count <= maxSourceFrames else { return stillFrame() }
+        var durations: [TimeInterval] = []
+        durations.reserveCapacity(count)
+        for index in 0..<count {
+            guard !isCancelled() else { return nil }
+            let delay: TimeInterval? = autoreleasepool {
+                guard let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any] else { return nil }
+                if let size = dimensions(props),
+                   !sourceDimensionsAreSafe(width: size.width, height: size.height) {
+                    // 用 NaN 区分不安全尺寸与缺失延时；不尝试解码异常画布。
+                    return .nan
+                }
+                let gif = props[kCGImagePropertyGIFDictionary] as? [CFString: Any]
+                let unclamped = gif?[kCGImagePropertyGIFUnclampedDelayTime] as? Double
+                if let unclamped, unclamped.isFinite, unclamped > 0 { return unclamped }
+                return gif?[kCGImagePropertyGIFDelayTime] as? Double
+            }
+            if delay?.isNaN == true { return stillFrame() }
+            durations.append(normalizedDelay(delay))
+        }
+
+        let sampled = sampleIndices(durations: durations)
+        guard !sampled.isEmpty else { return stillFrame() }
+        let uniqueFrames = Set(sampled).count
+        let perFrameBudget = maxRetainedBytes / max(1, uniqueFrames)
+        let side = thumbnailSide(width: canvas.width, height: canvas.height,
+                                 requested: maxPixelSize, perFrameBudget: perFrameBudget)
+        var frames: [CGImage] = []
+        frames.reserveCapacity(sampled.count)
+        var lastIndex = -1
+        var lastFrame: CGImage?
+        var retainedBytes = 0
+        var pendingSlots = 0
+        for index in sampled {
+            guard !isCancelled() else { return nil }
+            if index != lastIndex {
+                lastIndex = index
+                if let decoded = frame(at: index, side: side,
+                                       byteBudget: min(perFrameBudget, maxRetainedBytes - retainedBytes)),
+                   let cost = decodedBytes(decoded) {
+                    retainedBytes += cost
+                    lastFrame = decoded
+                }
+            }
+            if let lastFrame {
+                if pendingSlots > 0 {
+                    frames.append(contentsOf: Array(repeating: lastFrame, count: pendingSlots))
+                    pendingSlots = 0
+                }
+                frames.append(lastFrame)
+            } else {
+                pendingSlots += 1
+            }
+        }
+        guard !isCancelled() else { return nil }
+        guard !frames.isEmpty else { return stillFrame() }
+        return Sequence(frames: frames, duration: durations.reduce(0, +), retainedBytes: retainedBytes)
+    }
+}
+
+// 单一 actor 串行执行 CPU/内存密集的解码；调用任务取消后可在每帧及元数据循环中迅速停止。
+// 不在 actor 方法内开启 detached 子任务，使调用方 Task 的取消状态直接传播到解码器。
+private actor GIFDecodeWorker {
+    static let shared = GIFDecodeWorker()
+
+    func decode(from data: Data, maxPixelSize: Int) -> UIImage? {
+        AnimatedGIFView.decodeAnimatedGIF(from: data, maxPixelSize: maxPixelSize)
+    }
+
+    func decodeFirstFrame(from data: Data, maxPixelSize: Int) -> UIImage? {
+        guard let sequence = BoundedGIFFrameDecoder.decode(from: data, maxPixelSize: maxPixelSize, firstFrameOnly: true, isCancelled: { Task.isCancelled }),
+              let first = sequence.frames.first, !Task.isCancelled else { return nil }
+        return UIImage(cgImage: first)
+    }
+}
+
 public struct AnimatedGIFView: UIViewRepresentable {
     public let data: Data
     public var contentMode: UIView.ContentMode = .scaleAspectFit
+    public var fallbackImage: UIImage?
 
-    public init(data: Data, contentMode: UIView.ContentMode = .scaleAspectFit) {
+    public init(data: Data, contentMode: UIView.ContentMode = .scaleAspectFit, fallbackImage: UIImage? = nil) {
         self.data = data
         self.contentMode = contentMode
+        self.fallbackImage = fallbackImage
     }
 
     public func makeUIView(context: Context) -> UIImageView {
@@ -1252,18 +1464,21 @@ public struct AnimatedGIFView: UIViewRepresentable {
 
     public func updateUIView(_ uiView: UIImageView, context: Context) {
         uiView.contentMode = contentMode
+        let coordinator = context.coordinator
         let currentHash = data.hashValue
-        guard context.coordinator.lastDataHash != currentHash else { return }
-        context.coordinator.lastDataHash = currentHash
-        context.coordinator.decodeTask?.cancel()
+        guard coordinator.lastDataHash != currentHash else {
+            // 首帧加载与动图解码独立，保留稍晚到达的已解码静态图作为安全占位。
+            if uiView.image == nil, let fallbackImage { uiView.image = fallbackImage }
+            return
+        }
+        coordinator.lastDataHash = currentHash
+        coordinator.decodeTask?.cancel()
+        uiView.image = fallbackImage
         let rawData = data
-        context.coordinator.decodeTask = Task.detached(priority: .userInitiated) {
-            let decoded = Self.decodeAnimatedGIF(from: rawData) ?? UIImage(data: rawData)
-            guard !Task.isCancelled else { return }
-            await MainActor.run { [weak uiView] in
-                guard let uiView, context.coordinator.lastDataHash == currentHash else { return }
-                uiView.image = decoded
-            }
+        coordinator.decodeTask = Task { [weak coordinator, weak uiView] in
+            let decoded = await Self.decodeAnimatedGIFInBackground(from: rawData)
+            guard !Task.isCancelled, let coordinator, coordinator.lastDataHash == currentHash else { return }
+            if let decoded { uiView?.image = decoded }
         }
     }
 
@@ -1273,52 +1488,41 @@ public struct AnimatedGIFView: UIViewRepresentable {
         coordinator.decodeTask?.cancel()
         coordinator.decodeTask = nil
         uiView.image = nil
-        coordinator.lastDataHash = 0
+        coordinator.lastDataHash = nil
     }
 
     @MainActor
     public final class Coordinator {
-        var lastDataHash: Int = 0
+        var lastDataHash: Int?
         var decodeTask: Task<Void, Never>?
     }
 
     nonisolated public static func decodeAnimatedGIF(from data: Data, maxPixelSize: Int = 900) -> UIImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-        let count = CGImageSourceGetCount(source)
-        guard count > 1 else { return UIImage(data: data) }
-
-        let strideStep = max(1, count / 90)
-        let thumbOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
-        ]
-
-        var frames: [UIImage] = []
-        var totalDuration: TimeInterval = 0
-        var index = 0
-        while index < count {
-            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, index, thumbOptions as CFDictionary)
-                ?? CGImageSourceCreateImageAtIndex(source, index, nil) else {
-                index += strideStep
-                continue
-            }
-            var frameDuration: TimeInterval = 0.1
-            if let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any],
-               let gifProps = props[kCGImagePropertyGIFDictionary] as? [CFString: Any] {
-                if let unclamped = gifProps[kCGImagePropertyGIFUnclampedDelayTime] as? Double, unclamped > 0 {
-                    frameDuration = unclamped
-                } else if let delay = gifProps[kCGImagePropertyGIFDelayTime] as? Double, delay > 0 {
-                    frameDuration = delay
-                }
-            }
-            if frameDuration < 0.02 { frameDuration = 0.08 }
-            totalDuration += frameDuration * Double(strideStep)
-            frames.append(UIImage(cgImage: cgImage))
-            index += strideStep
+        guard let sequence = BoundedGIFFrameDecoder.decode(from: data, maxPixelSize: maxPixelSize, isCancelled: { Task.isCancelled }),
+              !Task.isCancelled else { return nil }
+        var cachedImages: [ObjectIdentifier: UIImage] = [:]
+        var images: [UIImage] = []
+        images.reserveCapacity(sequence.frames.count)
+        for frame in sequence.frames {
+            guard !Task.isCancelled else { return nil }
+            let key = ObjectIdentifier(frame)
+            let image = cachedImages[key] ?? UIImage(cgImage: frame)
+            cachedImages[key] = image
+            images.append(image)
         }
-        guard !frames.isEmpty else { return nil }
-        return UIImage.animatedImage(with: frames, duration: max(0.1, totalDuration))
+        guard let first = images.first, !Task.isCancelled else { return nil }
+        guard cachedImages.count > 1 else { return first }
+        return UIImage.animatedImage(with: images, duration: sequence.duration) ?? first
+    }
+
+    /// UI 调用必须通过串行后台入口；同步入口仅用于解码器内部及独立性能测试。
+    nonisolated public static func decodeAnimatedGIFInBackground(from data: Data, maxPixelSize: Int = 900) async -> UIImage? {
+        await GIFDecodeWorker.shared.decode(from: data, maxPixelSize: maxPixelSize)
+    }
+
+    /// 预览图与动画共用预算/串行解码器，避免额外读取原尺寸 GIF 首帧。
+    nonisolated public static func decodeGIFStillInBackground(from data: Data, maxPixelSize: Int) async -> UIImage? {
+        await GIFDecodeWorker.shared.decodeFirstFrame(from: data, maxPixelSize: maxPixelSize)
     }
 }
 
@@ -1506,7 +1710,7 @@ public struct MediaContextMenuPreview: View {
                     }
 
                     if let gifData, item.isGif, !isDismissing {
-                        AnimatedGIFView(data: gifData, contentMode: .scaleAspectFill)
+                        AnimatedGIFView(data: gifData, contentMode: .scaleAspectFill, fallbackImage: displayResult?.image)
                             .frame(width: liveWidth, height: liveHeight)
                             .clipped()
                     } else if let displayResult {
@@ -1600,11 +1804,26 @@ public struct MediaContextMenuPreview: View {
                 guard !Task.isCancelled else { return }
             }
 
-            if let loaded = await ImagePipeline.shared.loadImage(
-                urlString: item.sourceUrl,
-                maxPixelSize: 1600,
-                preferHDR: !disableHDR
-            ) {
+            gifData = nil
+            let loaded: LoadedImageResult?
+            var rawGIF: Data? = nil
+            if item.isGif {
+                if let raw = await ImagePipeline.shared.fetchRawData(urlString: item.sourceUrl),
+                   let still = await AnimatedGIFView.decodeGIFStillInBackground(from: raw, maxPixelSize: 900),
+                   !Task.isCancelled {
+                    rawGIF = raw
+                    loaded = LoadedImageResult(image: still, hasHDRGainMap: false, pixelSize: still.size)
+                } else {
+                    loaded = nil
+                }
+            } else {
+                loaded = await ImagePipeline.shared.loadImage(
+                    urlString: item.sourceUrl,
+                    maxPixelSize: 1600,
+                    preferHDR: !disableHDR
+                )
+            }
+            if let loaded {
                 guard !Task.isCancelled else { return }
                 if !hadInitialImage {
                     lockedPreviewSize = Self.preferredSize(for: item, imageSize: loaded.image.size)
@@ -1616,7 +1835,7 @@ public struct MediaContextMenuPreview: View {
             isUpgradeSettled = true
 
             if item.isGif {
-                gifData = await ImagePipeline.shared.fetchRawData(urlString: item.sourceUrl)
+                gifData = rawGIF
                 return
             }
 

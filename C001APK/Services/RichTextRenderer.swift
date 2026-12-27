@@ -25,6 +25,7 @@ public enum EmojiBundleStore {
     private static let richTextCache: NSCache<NSString, TextBox> = {
         let cache = NSCache<NSString, TextBox>()
         cache.countLimit = 400
+        cache.totalCostLimit = 8 * 1024 * 1024
         return cache
     }()
 
@@ -185,8 +186,11 @@ public enum EmojiBundleStore {
         showEmoji: Bool = true,
         enableLinks: Bool = true
     ) -> Text {
-        let cacheKey = "\(Int(emojiPointSize * 10))|\(showEmoji)|\(enableLinks)|\(raw)" as NSString
-        if let cached = richTextCache.object(forKey: cacheKey) {
+        let inputBytes = raw.utf8.count
+        let cacheKey = inputBytes <= 32 * 1024
+            ? "\(Double(emojiPointSize).bitPattern)|\(showEmoji)|\(enableLinks)|\(raw)" as NSString
+            : nil
+        if let cacheKey, let cached = richTextCache.object(forKey: cacheKey) {
             return cached.text
         }
         let tokens = FeedHTMLParser.tokenize(raw)
@@ -219,7 +223,10 @@ public enum EmojiBundleStore {
                 combined = Text("\(combined)\(piece)")
             }
         }
-        richTextCache.setObject(TextBox(combined), forKey: cacheKey)
+        if let cacheKey {
+            richTextCache.setObject(TextBox(combined), forKey: cacheKey,
+                                    cost: inputBytes * 3 + tokens.count * 160 + 128)
+        }
         return combined
     }
 
@@ -236,10 +243,54 @@ public enum EmojiBundleStore {
     }
 }
 
+// 缓存校验必须按原始 UTF-8 字节而非 Unicode 规范等价比较。常见 Swift String
+// 可直接比较连续缓冲区，避免 Debug 构建的逐字节迭代；桥接字符串保留安全退路。
+private func exactUTF8Equal(_ lhs: String, _ rhs: String) -> Bool {
+    let left = lhs.utf8
+    let right = rhs.utf8
+    guard left.count == right.count else { return false }
+    if left.isEmpty { return true }
+    if let equal = left.withContiguousStorageIfAvailable({ a -> Bool? in
+        right.withContiguousStorageIfAvailable { b in
+            guard let aBase = a.baseAddress, let bBase = b.baseAddress else { return false }
+            return memcmp(aBase, bBase, a.count) == 0
+        }
+    }) ?? nil {
+        return equal
+    }
+    return left.elementsEqual(right)
+}
+
 @MainActor
 public enum RichTextRenderer {
-    private static let cache: NSCache<NSString, NSAttributedString> = {
-        let cache = NSCache<NSString, NSAttributedString>()
+    // 快速哈希用于定位，命中后完整校验原文与所有渲染参数，避免哈希碰撞、链接色或字号差异导致错内容。
+    private final class RenderBox: NSObject {
+        let source: String
+        let fontSize: CGFloat
+        let textColor: UIColor
+        let linkColor: UIColor
+        let showEmoji: Bool
+        let value: NSAttributedString
+
+        init(source: String, fontSize: CGFloat, textColor: UIColor, linkColor: UIColor,
+             showEmoji: Bool, value: NSAttributedString) {
+            self.source = source
+            self.fontSize = fontSize
+            self.textColor = textColor
+            self.linkColor = linkColor
+            self.showEmoji = showEmoji
+            self.value = value
+        }
+
+        func matches(_ source: String, fontSize: CGFloat, textColor: UIColor,
+                     linkColor: UIColor, showEmoji: Bool) -> Bool {
+            self.fontSize == fontSize && self.textColor == textColor && self.linkColor == linkColor
+                && self.showEmoji == showEmoji && exactUTF8Equal(self.source, source)
+        }
+    }
+
+    private static let cache: NSCache<NSString, RenderBox> = {
+        let cache = NSCache<NSString, RenderBox>()
         cache.countLimit = 400
         cache.totalCostLimit = 24 * 1024 * 1024
         return cache
@@ -247,6 +298,7 @@ public enum RichTextRenderer {
 
     public static func purgeCache() {
         cache.removeAllObjects()
+        FeedHTMLParser.purgeTokenCache()
     }
 
     public static func attributedString(
@@ -256,9 +308,13 @@ public enum RichTextRenderer {
         linkColor: UIColor = .tintColor,
         showEmoji: Bool = true
     ) -> NSAttributedString {
-        let key = "\(Int(fontSize * 10))|\(showEmoji ? 1 : 0)|\(textColor.hash)|\(html.utf16.count)|\(html.hashValue)" as NSString
-        if let cached = cache.object(forKey: key) {
-            return cached
+        let inputBytes = html.utf8.count
+        let key = inputBytes <= 32 * 1024
+            ? "\(Double(fontSize).bitPattern)|\(showEmoji)|\(textColor.hash)|\(linkColor.hash)|\(inputBytes)|\(html.hashValue)" as NSString
+            : nil
+        if let key, let cached = cache.object(forKey: key),
+           cached.matches(html, fontSize: fontSize, textColor: textColor, linkColor: linkColor, showEmoji: showEmoji) {
+            return cached.value
         }
 
         let tokens = FeedHTMLParser.tokenize(html)
@@ -268,6 +324,8 @@ public enum RichTextRenderer {
         paragraph.paragraphSpacing = 6
 
         let result = NSMutableAttributedString()
+        // 样式只含粗体/斜体组合；一个渲染过程内至多构造 4 种字体。
+        var styledFonts: [UIFontDescriptor.SymbolicTraits.RawValue: UIFont] = [:]
 
         for token in tokens {
             switch token {
@@ -301,10 +359,17 @@ public enum RichTextRenderer {
                 if bold { traits.insert(.traitBold) }
                 if italic { traits.insert(.traitItalic) }
                 let resolvedFont: UIFont
-                if !traits.isEmpty, let descriptor = baseFont.fontDescriptor.withSymbolicTraits(traits) {
-                    resolvedFont = UIFont(descriptor: descriptor, size: fontSize)
-                } else {
+                if traits.isEmpty {
                     resolvedFont = baseFont
+                } else if let cachedFont = styledFonts[traits.rawValue] {
+                    resolvedFont = cachedFont
+                } else {
+                    if let descriptor = baseFont.fontDescriptor.withSymbolicTraits(traits) {
+                        resolvedFont = UIFont(descriptor: descriptor, size: fontSize)
+                    } else {
+                        resolvedFont = baseFont
+                    }
+                    styledFonts[traits.rawValue] = resolvedFont
                 }
 
                 var attrs: [NSAttributedString.Key: Any] = [
@@ -323,7 +388,13 @@ public enum RichTextRenderer {
             }
         }
 
-        cache.setObject(result, forKey: key, cost: html.utf16.count * 2 + 256)
+        if let key {
+            let value = NSAttributedString(attributedString: result)
+            let cost = inputBytes + value.length * 2 + tokens.count * 160 + 256
+            cache.setObject(RenderBox(source: html, fontSize: fontSize, textColor: textColor, linkColor: linkColor,
+                                      showEmoji: showEmoji, value: value), forKey: key, cost: cost)
+            return value
+        }
         return result
     }
 

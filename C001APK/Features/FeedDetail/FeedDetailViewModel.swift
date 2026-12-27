@@ -16,9 +16,13 @@ public final class FeedDetailViewModel {
     private var replyPresentationRevision: UInt64 = 0
     @ObservationIgnored private var replyPresentationCache = ReplyPresentationCache()
     public var answers: [HomeFeedRow] = []
-    public var sortMode: ReplySortMode = .datelineDesc
+    public var sortMode: ReplySortMode = .datelineDesc {
+        didSet { if oldValue != sortMode { cancelReplyReads() } }
+    }
     public var answerSortMode: AnswerSortMode = .defaultSort
-    public var authorOnly = false
+    public var authorOnly = false {
+        didSet { if oldValue != authorOnly { cancelReplyReads() } }
+    }
     public var isCoinRepliesExpanded = false
     public var temporarilyRevealedFilter = false
     public private(set) var repliesDeferred = false
@@ -38,7 +42,8 @@ public final class FeedDetailViewModel {
     public private(set) var isDeletedOrUnavailable = false
     public private(set) var didCheckScrollDetail = false
 
-    private var currentReplyPage = 1
+    @ObservationIgnored private var replyRead = ReplyReadLifecycle()
+    @ObservationIgnored private var replyReadTask: Task<Void, Never>?
     private var currentAnswerPage = 1
 
     func replyPresentation(for feed: FeedItem, appState: AppState) -> ReplyPresentation {
@@ -112,7 +117,7 @@ public final class FeedDetailViewModel {
             isLoadingFeed = false
             isRefreshingDetail = false
             isResolvingInitialDetail = false
-            isLoadingReplies = false
+            cancelReplyReads()
             feed = nil
             isDeletedOrUnavailable = true
             errorMessage = "该动态已被删除或不存在"
@@ -123,7 +128,7 @@ public final class FeedDetailViewModel {
             isLoadingFeed = false
             isRefreshingDetail = false
             isResolvingInitialDetail = false
-            isLoadingReplies = false
+            cancelReplyReads()
             feed = nil
             isDeletedOrUnavailable = true
             errorMessage = "该动态已被删除或不存在"
@@ -135,7 +140,7 @@ public final class FeedDetailViewModel {
             isLoadingFeed = false
             isRefreshingDetail = false
             isResolvingInitialDetail = false
-            isLoadingReplies = false
+            cancelReplyReads()
             feed = nil
             isDeletedOrUnavailable = true
             errorMessage = "该动态已被删除或不存在"
@@ -165,10 +170,16 @@ public final class FeedDetailViewModel {
         isLoadingFeed = !hadInitialFeed
         isRefreshingDetail = false
         isResolvingInitialDetail = true
-        isLoadingReplies = replies.isEmpty && !repliesDeferred
         errorMessage = nil
-        currentReplyPage = 1
-        hasMoreReplies = true
+        // 在任何 suspension 前创建请求快照；不能由稍后启动的 async let 抢占新排序。
+        let initialRepliesTask: Task<Void, Never>?
+        if repliesDeferred {
+            cancelReplyReads()
+            hasMoreReplies = true
+            initialRepliesTask = nil
+        } else {
+            initialRepliesTask = beginReplyRefresh(appState: appState, showLoading: replies.isEmpty)
+        }
 
         if let initialFeed, !shouldFetchImmediately {
             let hasProductRelation = initialFeed.relationEntities.contains {
@@ -184,9 +195,6 @@ public final class FeedDetailViewModel {
                 verified: (!initialFeed.needsDetailRefresh && !shouldRefreshProductMeta && !shouldFetchPinnedRepliesMeta) || alreadyVerified
             )
             appState.historyAndFav.recordVisit(initialFeed, enabled: appState.settings.recordHistory)
-            async let repliesTask: Void = repliesDeferred
-                ? ()
-                : fetchReplies(page: 1, append: false, appState: appState)
             async let answersTask: Void = shouldReloadAnswers
                 ? reloadAnswers(appState: appState)
                 : ()
@@ -216,15 +224,11 @@ public final class FeedDetailViewModel {
             }
             isResolvingInitialDetail = false
             isLoadingFeed = false
-            _ = await repliesTask
-            isLoadingReplies = false
+            await waitForReplyRead(initialRepliesTask)
             return
         }
 
         async let loadedFeed = fetchFeedDetail(appState: appState)
-        async let initialReplies: Void = repliesDeferred
-            ? ()
-            : await fetchReplies(page: 1, append: false, appState: appState)
 
         if var loaded = await loadedFeed,
            !loaded.isDeleted,
@@ -253,23 +257,14 @@ public final class FeedDetailViewModel {
         isResolvingInitialDetail = false
         isLoadingFeed = false
 
-        _ = await initialReplies
-        isLoadingReplies = false
+        await waitForReplyRead(initialRepliesTask)
     }
 
     public func loadDeferredReplies(appState: AppState) async {
+        guard !Task.isCancelled else { return }
         repliesDeferred = false
-        currentReplyPage = 1
-        hasMoreReplies = true
-        isLoadingReplies = true
-        defer {
-            isLoadingReplies = false
-            let hasSzlm = !appState.settings.protocolParameters.szlmID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            if replies.isEmpty && !hasSzlm {
-                repliesDeferred = true
-            }
-        }
-        await fetchReplies(page: 1, append: false, appState: appState)
+        let task = beginReplyRefresh(appState: appState, showLoading: true, restoreDeferredOnEmpty: true)
+        await waitForReplyRead(task)
     }
 
     /// Quietly checks on scroll whether a potentially truncated/collapsed feed needs updating,
@@ -424,33 +419,105 @@ public final class FeedDetailViewModel {
         }
     }
 
+    // MARK: - Reply read lifecycle
+
+    private var replyQuery: ReplyReadLifecycle.Query {
+        .init(sort: sortMode.rawValue, authorOnly: authorOnly)
+    }
+
+    /// 退出阅读页或查询条件变化时立即失效；即使底层没响应取消，也不能写回旧结果。
+    public func cancelReplyReads(preservingCommittedPage: Bool = false) {
+        replyRead.invalidate(preservingCommittedPage: preservingCommittedPage)
+        replyReadTask?.cancel()
+        replyReadTask = nil
+        isLoadingReplies = false
+        isLoadingMoreReplies = false
+    }
+
     public func reloadReplies(appState: AppState) async {
-        currentReplyPage = 1
-        hasMoreReplies = true
-        isLoadingReplies = true
-        defer { isLoadingReplies = false }
-        await fetchReplies(page: 1, append: false, appState: appState)
+        let task = beginReplyRefresh(appState: appState, showLoading: true)
+        await waitForReplyRead(task)
     }
 
     public func loadMoreReplies(appState: AppState) async {
-        guard !isLoadingReplies, !isLoadingMoreReplies, hasMoreReplies else { return }
-        isLoadingMoreReplies = true
-        defer { isLoadingMoreReplies = false }
-        await fetchReplies(page: currentReplyPage + 1, append: true, appState: appState)
+        guard !Task.isCancelled, hasMoreReplies,
+              let request = replyRead.beginMore(query: replyQuery) else { return }
+        let task = startReplyRead(request, appState: appState, showLoading: true)
+        await waitForReplyRead(task)
     }
 
-    private func fetchReplies(page: Int, append: Bool, appState: AppState) async {
+    private func beginReplyRefresh(
+        appState: AppState,
+        showLoading: Bool,
+        restoreDeferredOnEmpty: Bool = false
+    ) -> Task<Void, Never>? {
+        guard !Task.isCancelled else { return nil }
+        let request = replyRead.beginFirst(query: replyQuery)
+        hasMoreReplies = true
+        return startReplyRead(request, appState: appState, showLoading: showLoading,
+                              restoreDeferredOnEmpty: restoreDeferredOnEmpty)
+    }
+
+    private func startReplyRead(
+        _ request: ReplyReadLifecycle.Request,
+        appState: AppState,
+        showLoading: Bool,
+        restoreDeferredOnEmpty: Bool = false
+    ) -> Task<Void, Never> {
+        replyReadTask?.cancel()
+        isLoadingReplies = !request.appends && showLoading
+        isLoadingMoreReplies = request.appends
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                // 只允许本轮清理本轮 spinner，旧 defer 不会清掉新请求的状态。
+                if self.replyRead.finish(request) {
+                    self.replyReadTask = nil
+                    self.isLoadingReplies = false
+                    self.isLoadingMoreReplies = false
+                    if restoreDeferredOnEmpty && !Task.isCancelled {
+                        let hasSzlm = !appState.settings.protocolParameters.szlmID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        if self.replies.isEmpty && !hasSzlm {
+                            self.repliesDeferred = true
+                        }
+                    }
+                }
+            }
+            await self.fetchReplies(request, appState: appState)
+        }
+        replyReadTask = task
+        return task
+    }
+
+    private func waitForReplyRead(_ task: Task<Void, Never>?) async {
+        guard let task else { return }
+        // Task 是当前读取的取消句柄；SwiftUI 外层 task 取消时显式向内传递。
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func acceptsReplyRead(_ request: ReplyReadLifecycle.Request) -> Bool {
+        !Task.isCancelled && !isDeletedOrUnavailable && replyRead.accepts(request, query: replyQuery)
+    }
+
+    private func fetchReplies(_ request: ReplyReadLifecycle.Request, appState: AppState) async {
+        guard acceptsReplyRead(request) else { return }
         do {
             let fetched = try await API.replies(
                 feedID: feedID,
-                page: page,
-                listType: sortMode.rawValue,
-                authorOnly: authorOnly
+                page: request.page,
+                listType: request.query.sort,
+                authorOnly: request.query.authorOnly
             )
+            // 先验收归属再预取/提交，避免滚动离开后或旧排序返回后做无用工作。
+            guard acceptsReplyRead(request) else { return }
             if !fetched.isEmpty {
                 ImagePipeline.shared.preheatReplies(fetched, from: -1)
             }
-            if append {
+            if request.appends {
                 var seen = Set(replies.map(\.id))
                 let unique = fetched.filter { seen.insert($0.id).inserted }
                 withAnimation(.easeInOut(duration: 0.2)) {
@@ -463,11 +530,12 @@ public final class FeedDetailViewModel {
                 }
                 hasMoreReplies = !fetched.isEmpty
             }
-            currentReplyPage = page
+            replyRead.markSuccess(request)
         } catch {
+            guard !(error is CancellationError), acceptsReplyRead(request) else { return }
             let retried = await appState.handleAPIError(error)
-            if retried && !append {
-                await fetchReplies(page: page, append: false, appState: appState)
+            if retried && !request.appends && acceptsReplyRead(request) {
+                await fetchReplies(request, appState: appState)
             }
         }
     }
@@ -635,6 +703,76 @@ public final class FeedDetailViewModel {
         } catch {
             _ = await appState.handleAPIError(error)
             return false
+        }
+    }
+}
+
+// MARK: - Reply read request ownership
+
+/// 纯读状态：快照包含查询和请求序号；只有成功首屏才能开始该查询的下一页。
+/// 无服务、视图或认证依赖，便于以延迟替身验证跨 await 竞态。
+struct ReplyReadLifecycle {
+    struct Query: Equatable, Sendable {
+        let sort: String
+        let authorOnly: Bool
+    }
+
+    struct Request: Equatable, Sendable {
+        let sequence: UInt64
+        let query: Query
+        let page: Int
+
+        var appends: Bool { page > 1 }
+    }
+
+    private var sequence: UInt64 = 0
+    private var active: Request?
+    private var committedQuery: Query?
+    private var committedPage = 0
+
+    mutating func beginFirst(query: Query) -> Request {
+        committedQuery = nil
+        committedPage = 0
+        return begin(query: query, page: 1)
+    }
+
+    mutating func beginMore(query: Query) -> Request? {
+        guard active == nil, committedQuery == query, committedPage > 0 else { return nil }
+        return begin(query: query, page: committedPage + 1)
+    }
+
+    private mutating func begin(query: Query, page: Int) -> Request {
+        sequence &+= 1
+        let request = Request(sequence: sequence, query: query, page: page)
+        active = request
+        return request
+    }
+
+    func accepts(_ request: Request, query: Query) -> Bool {
+        active == request && request.query == query
+    }
+
+    mutating func markSuccess(_ request: Request) {
+        guard active == request else { return }
+        committedQuery = request.query
+        committedPage = request.page
+    }
+
+    @discardableResult
+    mutating func finish(_ request: Request) -> Bool {
+        guard active == request else { return false }
+        active = nil
+        return true
+    }
+
+    mutating func invalidate(preservingCommittedPage: Bool = false) {
+        sequence &+= 1
+        active = nil
+        // 暂时进入图片/下一级页面，可保留已完整提交的分页位置。
+        // 筛选改变、错误详情或新首屏则必须重新取得第一页。
+        if !preservingCommittedPage {
+            committedQuery = nil
+            committedPage = 0
         }
     }
 }
