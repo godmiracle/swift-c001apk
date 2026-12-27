@@ -11,6 +11,7 @@ public struct FeedRowView: View {
     public var onContextDelete: (() -> Void)? = nil
     public var onSelectFeed: (() -> Void)?
     public var onLikeChanged: ((Bool, Int) -> Void)?
+    public var useNativeLazyLifecycle: Bool = false
 
     @Environment(AppState.self) private var appState
     @Environment(\.zoomNamespace) private var zoomNamespace
@@ -30,7 +31,8 @@ public struct FeedRowView: View {
         contextDeleteTitle: String? = nil,
         onContextDelete: (() -> Void)? = nil,
         onSelectFeed: (() -> Void)? = nil,
-        onLikeChanged: ((Bool, Int) -> Void)? = nil
+        onLikeChanged: ((Bool, Int) -> Void)? = nil,
+        useNativeLazyLifecycle: Bool = false
     ) {
         self.feed = feed
         self.originBadgeIsCloud = originBadgeIsCloud
@@ -39,11 +41,22 @@ public struct FeedRowView: View {
         self.onContextDelete = onContextDelete
         self.onSelectFeed = onSelectFeed
         self.onLikeChanged = onLikeChanged
+        self.useNativeLazyLifecycle = useNativeLazyLifecycle
         self._isLiked = State(initialValue: feed.isLiked)
         self._likeCount = State(initialValue: feed.likeNum)
     }
 
     public var body: some View {
+        // 首页已经由 LazyVStack 管理行生命周期，避免再按固定屏幕坐标反复替换正文。
+        // 其它入口继续使用原逻辑，待其实际滚动行为验证后再扩大范围。
+        if useNativeLazyLifecycle {
+            cardBody
+        } else {
+            legacyVisibilityManagedCard
+        }
+    }
+
+    private var legacyVisibilityManagedCard: some View {
         Group {
             if !isOnScreen && measuredHeight > 40 {
                 Color.clear
@@ -52,6 +65,13 @@ public struct FeedRowView: View {
                     .padding(.horizontal, 12)
             } else {
                 cardBody
+                    .onGeometryChange(for: CGFloat.self) { geo in
+                        geo.size.height
+                    } action: { _, newHeight in
+                        if newHeight > 40, abs(newHeight - measuredHeight) > 2 {
+                            measuredHeight = newHeight
+                        }
+                    }
             }
         }
         .onGeometryChange(for: Bool.self) { geo in
@@ -59,9 +79,7 @@ public struct FeedRowView: View {
             return frame.maxY > -200 && frame.minY < 1300
         } action: { _, nearScreen in
             if nearScreen {
-                if !isOnScreen {
-                    isOnScreen = true
-                }
+                if !isOnScreen { isOnScreen = true }
             } else if measuredHeight > 40 {
                 isOnScreen = false
             }
@@ -122,13 +140,6 @@ public struct FeedRowView: View {
         }
         .onChange(of: feed.likeNum) { _, newValue in
             likeCount = newValue
-        }
-        .onGeometryChange(for: CGFloat.self) { geo in
-            geo.size.height
-        } action: { _, newHeight in
-            if newHeight > 40, abs(newHeight - measuredHeight) > 2 {
-                measuredHeight = newHeight
-            }
         }
     }
 
