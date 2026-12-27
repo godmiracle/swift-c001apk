@@ -4,19 +4,21 @@ import SwiftUI
 public struct HomeRowRenderer: View {
     public let row: HomeFeedRow
     public var onSelectFeed: ((FeedItem) -> Void)?
+    public var useNativeLazyLifecycle: Bool
 
     @Environment(AppState.self) private var appState
 
-    public init(row: HomeFeedRow, onSelectFeed: ((FeedItem) -> Void)? = nil) {
+    public init(row: HomeFeedRow, onSelectFeed: ((FeedItem) -> Void)? = nil, useNativeLazyLifecycle: Bool = false) {
         self.row = row
         self.onSelectFeed = onSelectFeed
+        self.useNativeLazyLifecycle = useNativeLazyLifecycle
     }
 
     public var body: some View {
         switch row {
         case let .feed(feed):
             if shouldShowFeed(feed) {
-                FeedRowView(feed: feed, onSelectFeed: onSelectFeed.map { callback in { callback(feed) } })
+                FeedRowView(feed: feed, onSelectFeed: onSelectFeed.map { callback in { callback(feed) } }, useNativeLazyLifecycle: useNativeLazyLifecycle)
             }
 
         case let .product(product):

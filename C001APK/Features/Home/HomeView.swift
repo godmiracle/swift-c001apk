@@ -712,7 +712,7 @@ public struct HomeView: View {
                                 .padding(.vertical, 32)
                         } else {
                             ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-                                HomeRowRenderer(row: row)
+                                HomeRowRenderer(row: row, useNativeLazyLifecycle: true)
                                     .onAppear {
                                         preheatUpcomingMedia(in: rows, from: index)
                                         if index >= rows.count - 8 {
@@ -787,7 +787,7 @@ public struct HomeView: View {
                             .padding(.vertical, 32)
                     } else {
                         ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-                            HomeRowRenderer(row: row)
+                            HomeRowRenderer(row: row, useNativeLazyLifecycle: true)
                                 .onAppear {
                                     preheatUpcomingMedia(in: rows, from: index)
                                     if index >= rows.count - 8 {
