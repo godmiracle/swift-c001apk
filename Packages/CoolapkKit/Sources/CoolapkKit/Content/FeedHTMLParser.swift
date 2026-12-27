@@ -467,39 +467,77 @@ public enum FeedHTMLParser: Sendable {
         return tokens
     }
 
-    public static func plainText(_ html: String) -> String {
-        var output = ""
-        for token in tokenize(html) {
-            switch token {
-            case let .text(str, _, _, _, _): output += str
-            case let .emoji(name): output += name
-            case .newline: output += "\n"
-            }
+    // 只缓存不可变的解析结果，不缓存 UI 或用户状态；NSCache 可在内存压力下自行回收。
+    private final class ProjectionBox: NSObject {
+        let text: String
+        let coinOnly: Bool
+
+        init(text: String, coinOnly: Bool) {
+            self.text = text
+            self.coinOnly = coinOnly
         }
-        return output.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private final class ProjectionCache: @unchecked Sendable {
+        let storage: NSCache<NSString, ProjectionBox> = {
+            let cache = NSCache<NSString, ProjectionBox>()
+            cache.countLimit = 512
+            cache.totalCostLimit = 4 * 1024 * 1024
+            return cache
+        }()
+    }
+
+    private static let projectionCache = ProjectionCache()
+
+    public static func plainText(_ html: String) -> String {
+        projection(for: html).text
     }
 
     public static func isCoinOnlyReply(message: String, pics: [String]) -> Bool {
         guard pics.allSatisfy({ $0.isEmpty }) else { return false }
-        let tokens = tokenize(message)
+        return projection(for: message).coinOnly
+    }
+
+    private static func projection(for html: String) -> ProjectionBox {
+        // 长文仍正常解析，但不占用阅读列表的短文本缓存。
+        let inputBytes = html.utf8.count
+        let cacheable = inputBytes <= 16 * 1024
+        let key = html as NSString
+        if cacheable, let cached = projectionCache.storage.object(forKey: key) {
+            return cached
+        }
+
+        var output = ""
         var hasCoinEmoji = false
-        for token in tokens {
+        var coinCompatible = true
+        for token in tokenize(html) {
             switch token {
-            case .newline:
-                continue
+            case let .text(str, _, _, _, _):
+                output += str
+                if coinCompatible && !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    coinCompatible = false
+                }
             case let .emoji(name):
+                output += name
                 if name.contains("酷币") || name == "[新币1分]" {
                     hasCoinEmoji = true
                 } else {
-                    return false
+                    coinCompatible = false
                 }
-            case let .text(str, _, _, _, _):
-                if !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    return false
-                }
+            case .newline:
+                output += "\n"
             }
         }
-        return hasCoinEmoji
+
+        let result = ProjectionBox(
+            text: output.trimmingCharacters(in: .whitespacesAndNewlines),
+            coinOnly: coinCompatible && hasCoinEmoji
+        )
+        if cacheable {
+            let cost = 2 * (inputBytes + result.text.utf8.count) + 128
+            projectionCache.storage.setObject(result, forKey: key, cost: cost)
+        }
+        return result
     }
 
     private static func apply(

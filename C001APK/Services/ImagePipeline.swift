@@ -31,6 +31,23 @@ private final class SyncImageMemoryStore: @unchecked Sendable {
     }
 }
 
+// 预取名额独立于可见图片请求；先占位再启动任务，避免同一轮 onAppear 重复抢占。
+private struct ImagePrefetchBudget {
+    private(set) var activeKeys: Set<String> = []
+    let limit: Int
+
+    var count: Int { activeKeys.count }
+
+    mutating func reserve(_ key: String) -> Bool {
+        guard activeKeys.count < limit else { return false }
+        return activeKeys.insert(key).inserted
+    }
+
+    mutating func release(_ key: String) {
+        activeKeys.remove(key)
+    }
+}
+
 public actor ImagePipeline {
     public static let shared = ImagePipeline()
     private static let memoryStore = SyncImageMemoryStore()
@@ -47,6 +64,7 @@ public actor ImagePipeline {
     private var diskPruneGeneration: UInt64 = 0
     private var pendingDiskPrune = false
     private var inFlightTasks: [String: Task<LoadedImageResult?, Never>] = [:]
+    private var prefetchBudget = ImagePrefetchBudget(limit: 3)
     private var userAgent: String = CoolapkToken.defaultUserAgent(
         deviceBrand: CoolapkToken.defaultDeviceBrand,
         deviceModel: CoolapkToken.defaultDeviceModel,
@@ -154,17 +172,31 @@ public actor ImagePipeline {
     }
 
     public func preheat(urls: [String], maxPixelSize: CGFloat? = nil) {
-        guard inFlightTasks.count < 24 else { return }
-        let targets = urls.prefix(8)
-        for raw in targets {
-            guard !raw.isEmpty,
-                  Self.cachedImageSync(urlString: raw, maxPixelSize: maxPixelSize, preferHDR: false) == nil else {
-                continue
-            }
-            Task.detached(priority: .background) {
-                _ = await ImagePipeline.shared.loadImage(urlString: raw, maxPixelSize: maxPixelSize, preferHDR: false)
+        // 不维护无限积压队列：快速滚动时宁可跳过过时预取，让当前可见图片优先。
+        // 每批最多两个预取，给同一窗口的头像/媒体批次留出另一个名额。
+        var admitted = 0
+        for raw in urls.prefix(8) {
+            guard admitted < 2,
+                  inFlightTasks.count + prefetchBudget.count < 24,
+                  prefetchBudget.count < prefetchBudget.limit else { break }
+            guard !Task.isCancelled, !raw.isEmpty,
+                  let normalized = normalizedURL(raw, preserveHTTP: false) else { continue }
+            let key = makeKey(url: normalized.absoluteString, maxPixelSize: maxPixelSize, preferHDR: false)
+            guard memoryCache.object(forKey: key as NSString) == nil,
+                  inFlightTasks[key] == nil,
+                  prefetchBudget.reserve(key) else { continue }
+            admitted += 1
+            Task(priority: .background) {
+                await performPreheat(url: raw, maxPixelSize: maxPixelSize, key: key)
             }
         }
+    }
+
+    private func performPreheat(url: String, maxPixelSize: CGFloat?, key: String) async {
+        defer { prefetchBudget.release(key) }
+        guard !Task.isCancelled else { return }
+        // 与正常显示复用原有 in-flight 去重和缓存，不变更实际图片请求行为。
+        _ = await loadImage(urlString: url, maxPixelSize: maxPixelSize, preferHDR: false)
     }
 
     public nonisolated func preheatRows(_ rows: [HomeFeedRow], from index: Int) {
