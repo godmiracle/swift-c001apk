@@ -208,6 +208,7 @@ public struct HomeView: View {
                 HomeTabsEditorSheet()
             }
             .onChange(of: displayTabs) { _, newTabs in
+                viewModel.updateVisibleTabs(active: activeDisplayTab, in: newTabs)
                 if let current = selectedDisplayTab, !newTabs.contains(current) {
                     let fallback = newTabs.first ?? .builtin(.feed)
                     pendingAlignmentTab = nil
@@ -228,6 +229,7 @@ public struct HomeView: View {
                 }
             }
             .onChange(of: activeDisplayTab) { _, newTab in
+                viewModel.updateVisibleTabs(active: newTab, in: displayTabs)
                 appState.homeSelectedDisplayTabID = newTab.id
                 if case let .builtin(builtin) = newTab {
                     appState.homeSelectedTab = builtin
@@ -296,7 +298,8 @@ public struct HomeView: View {
                 }
             }
             .task(id: "\(appState.isSessionBootstrapped)|\(appState.settings.onboardingCompleted)|\(appState.sessionVersion)|\(appState.settings.enableCloudFollowLoad)|\(activeDisplayTab.id)|\(followViewModel.segment.rawValue)") {
-                guard appState.isSessionBootstrapped, appState.settings.onboardingCompleted else { return }
+                guard !Task.isCancelled, appState.isSessionBootstrapped, appState.settings.onboardingCompleted else { return }
+                viewModel.updateVisibleTabs(active: activeDisplayTab, in: displayTabs)
                 switch activeDisplayTab {
                 case let .builtin(tab):
                     if tab == .follow {
@@ -711,11 +714,13 @@ public struct HomeView: View {
                                 .frame(maxWidth: .infinity, minHeight: 280)
                                 .padding(.vertical, 32)
                         } else {
-                            ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                            ForEach(rows.enumerated(), id: \.element.id) { index, row in
                                 HomeRowRenderer(row: row, useNativeLazyLifecycle: true)
-                                    .onAppear {
+                                    .task(id: HomeDisplayTab.builtin(tab) == activeDisplayTab) {
+                                        guard !Task.isCancelled, HomeDisplayTab.builtin(tab) == activeDisplayTab else { return }
                                         preheatUpcomingMedia(in: rows, from: index)
                                         if index >= rows.count - 8 {
+                                            // 分页不能因单行滚出屏幕而取消；分类切换由 VM 代数校验负责。
                                             Task { await viewModel.loadMore(tab: tab, appState: appState) }
                                         }
                                     }
@@ -786,9 +791,10 @@ public struct HomeView: View {
                             .frame(maxWidth: .infinity, minHeight: 280)
                             .padding(.vertical, 32)
                     } else {
-                        ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                        ForEach(rows.enumerated(), id: \.element.id) { index, row in
                             HomeRowRenderer(row: row, useNativeLazyLifecycle: true)
-                                .onAppear {
+                                .task(id: HomeDisplayTab.server(tab) == activeDisplayTab) {
+                                    guard !Task.isCancelled, HomeDisplayTab.server(tab) == activeDisplayTab else { return }
                                     preheatUpcomingMedia(in: rows, from: index)
                                     if index >= rows.count - 8 {
                                         Task { await viewModel.loadMoreServerTab(tab, appState: appState) }
