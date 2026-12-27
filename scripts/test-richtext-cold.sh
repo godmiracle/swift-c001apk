@@ -37,6 +37,8 @@ import Foundation
         let old = signature(BaselineParser.tokenize(input))
         let cold = signature(FeedHTMLParser.tokenize(input))
         let warm = signature(FeedHTMLParser.tokenize(input))
+        precondition(BaselineParser.isCoinOnlyReply(message: input, pics: []) == FeedHTMLParser.isCoinOnlyReply(message: input, pics: []))
+        precondition(BaselineParser.isCoinOnlyReply(message: input, pics: ["", "image"]) == FeedHTMLParser.isCoinOnlyReply(message: input, pics: ["", "image"]))
         guard old == cold && cold == warm else {
             fatalError("解析输出差异：\(input.prefix(120)) old=\(old.prefix(5)) cold=\(cold.prefix(5)) warm=\(warm.prefix(5))")
         }
@@ -59,7 +61,7 @@ import Foundation
     static func main() {
         let pieces = [
             "中a", "👨‍👩‍👧‍👦", "e\u{301}", "é", " ", "\r\n",
-            "&amp;", "&#39;", "&nbsp;", "&lt;b&gt;", "[", "]", "(", ")",
+            "&#91;酷币&#93;", "&lbrack;酷币&rbrack;", "&#40;酷币&#41;", "[酷币]", "[新币1分]", "&amp;", "&#39;", "&nbsp;", "&lt;b&gt;", "[", "]", "(", ")",
             "[酷币]", "(滑稽)", "(未知)", "[未收录]", "[<a>]", "[\n]",
             "[1234567890123456789]", "[12345678901234567890]",
             "<b>", "</b>", "<strong>", "</strong>", "<i>", "</i>", "<s>", "</s>",
@@ -140,6 +142,22 @@ import Foundation
             print(String(format:"%@ baseline %.3fms / current cold %.3fms / current warm %.3fms, checksum %d",
                          name, old.0, cold.0, warmed.0, old.1))
         }
+        // 普通回复不含表情起始符，对每轮新的 500 条比较冷分类成本。
+        func coinMedian(_ baseline: Bool) -> Double {
+            var times: [Double] = []
+            for round in 0..<5 {
+                let inputs = (0..<500).map { "普通回复 \(round)-\($0) 这是一条没有表情的文本。" }
+                let start = DispatchTime.now().uptimeNanoseconds
+                for message in inputs {
+                    precondition(!(baseline
+                        ? BaselineParser.isCoinOnlyReply(message: message, pics: [])
+                        : FeedHTMLParser.isCoinOnlyReply(message: message, pics: [])))
+                }
+                times.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+            }
+            return times.sorted()[2]
+        }
+        print(String(format: "普通回复500 冷酷币分类 baseline %.3fms / current %.3fms", coinMedian(true), coinMedian(false)))
         print("PASS: exact cold/warm parity (1500 deterministic mixed cases + edge fixtures); bounded warm budget/dedup/cancellation/cache")
     }
 }

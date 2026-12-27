@@ -243,6 +243,24 @@ public enum EmojiBundleStore {
     }
 }
 
+// 缓存校验必须按原始 UTF-8 字节而非 Unicode 规范等价比较。常见 Swift String
+// 可直接比较连续缓冲区，避免 Debug 构建的逐字节迭代；桥接字符串保留安全退路。
+private func exactUTF8Equal(_ lhs: String, _ rhs: String) -> Bool {
+    let left = lhs.utf8
+    let right = rhs.utf8
+    guard left.count == right.count else { return false }
+    if left.isEmpty { return true }
+    if let equal = left.withContiguousStorageIfAvailable({ a -> Bool? in
+        right.withContiguousStorageIfAvailable { b in
+            guard let aBase = a.baseAddress, let bBase = b.baseAddress else { return false }
+            return memcmp(aBase, bBase, a.count) == 0
+        }
+    }) ?? nil {
+        return equal
+    }
+    return left.elementsEqual(right)
+}
+
 @MainActor
 public enum RichTextRenderer {
     // 快速哈希用于定位，命中后完整校验原文与所有渲染参数，避免哈希碰撞、链接色或字号差异导致错内容。
@@ -267,7 +285,7 @@ public enum RichTextRenderer {
         func matches(_ source: String, fontSize: CGFloat, textColor: UIColor,
                      linkColor: UIColor, showEmoji: Bool) -> Bool {
             self.fontSize == fontSize && self.textColor == textColor && self.linkColor == linkColor
-                && self.showEmoji == showEmoji && self.source.utf8.elementsEqual(source.utf8)
+                && self.showEmoji == showEmoji && exactUTF8Equal(self.source, source)
         }
     }
 

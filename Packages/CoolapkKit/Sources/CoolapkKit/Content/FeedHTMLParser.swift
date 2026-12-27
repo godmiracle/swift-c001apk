@@ -667,6 +667,9 @@ public enum FeedHTMLParser: Sendable {
 
     public static func isCoinOnlyReply(message: String, pics: [String]) -> Bool {
         guard pics.allSatisfy({ $0.isEmpty }) else { return false }
+        // 表情 token 只来自原文左方括号/圆括号；实体解码在普通文本分支，
+        // 不会再解析为表情。无候选的普通回复不需要创建完整投影及缓存。
+        guard message.utf8.contains(where: { $0 == 91 || $0 == 40 }) else { return false }
         return projection(for: message).coinOnly
     }
 
