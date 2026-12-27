@@ -10,7 +10,7 @@ public final class FeedDetailViewModel {
     public var feed: FeedItem?
     public var replies: [ReplyItem] = []
     public var answers: [HomeFeedRow] = []
-    public var sortMode: ReplySortMode = .lastUpdateDesc
+    public var sortMode: ReplySortMode = .datelineDesc
     public var answerSortMode: AnswerSortMode = .defaultSort
     public var authorOnly = false
     public var isCoinRepliesExpanded = false
