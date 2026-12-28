@@ -9,6 +9,7 @@ public struct ReplyThreadSheet: View {
     public var onRequestDismissAndRun: ((@escaping @MainActor () -> Void) -> Void)?
 
     @Environment(AppState.self) private var appState
+    @Environment(\.readingAppearance) private var readingAppearance
     @Environment(\.dismiss) private var dismiss
     @Namespace private var sheetZoomNamespace
     @State private var rootItem: ReplyItem
@@ -143,6 +144,11 @@ public struct ReplyThreadSheet: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
+            .background {
+                if readingAppearance.readingPalette != nil {
+                    readingAppearance.surfaceColor(.page).ignoresSafeArea()
+                }
+            }
             .listSectionSeparator(.hidden)
             .refreshable {
                 await loadInitial()

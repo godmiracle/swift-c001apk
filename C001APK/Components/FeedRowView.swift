@@ -719,6 +719,7 @@ private struct ConditionalNestedSurfaceModifier: ViewModifier {
 }
 
 public struct FeedRelationEntitiesView: View {
+    @Environment(\.readingAppearance) private var readingAppearance
     public enum Style {
         case card
         case detail
@@ -780,8 +781,8 @@ public struct FeedRelationEntitiesView: View {
                     .frame(height: chipHeight)
                     .background(
                         colorScheme == .dark
-                            ? Color(.tertiarySystemGroupedBackground)
-                            : Color(.secondarySystemBackground),
+                            ? readingAppearance.surfaceColor(.nested)
+                            : readingAppearance.surfaceColor(.inset),
                         in: Capsule()
                     )
                     .overlay {

@@ -914,6 +914,7 @@ public struct TopicDetailView: View {
 // MARK: - Product Detail
 
 public struct ProductDetailView: View {
+    @Environment(\.readingAppearance) private var readingAppearance
     public let productID: String
     public let initialTitle: String?
 
@@ -1574,7 +1575,7 @@ public struct ProductDetailView: View {
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 8)
                                         .background(
-                                            isSelected ? Color.accentColor.opacity(0.16) : Color(.tertiarySystemGroupedBackground),
+                                            isSelected ? Color.accentColor.opacity(0.16) : readingAppearance.surfaceColor(.nested),
                                             in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                                         )
                                         .overlay {
@@ -4687,6 +4688,7 @@ public struct CoolPicView: View {
 // MARK: - Multi-SKU Product Compare Sheet
 
 public struct ProductCompareSheet: View {
+    @Environment(\.readingAppearance) private var readingAppearance
     public let productTitle: String
     public let variants: [ProductConfigVariant]
     @State private var sectionsByID: [String: [ProductSpecSection]]
@@ -4822,7 +4824,7 @@ public struct ProductCompareSheet: View {
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 7)
                                     .background(
-                                        isSelected ? Color.accentColor.opacity(0.16) : Color(.tertiarySystemGroupedBackground),
+                                        isSelected ? Color.accentColor.opacity(0.16) : readingAppearance.surfaceColor(.nested),
                                         in: Capsule()
                                     )
                                     .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
@@ -4845,7 +4847,7 @@ public struct ProductCompareSheet: View {
                     .padding(.horizontal, 14)
                 }
                 .padding(.vertical, 10)
-                .background(Color(.secondarySystemGroupedBackground))
+                .background(readingAppearance.surfaceColor(.card))
 
                 if isLoadingAll && compareRows.isEmpty {
                     ProgressView("正在加载各版本完整规格…")

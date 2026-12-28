@@ -3,6 +3,7 @@ import SwiftUI
 import UIKit
 
 public struct SwipeDeckView: View {
+    @Environment(\.readingAppearance) private var readingAppearance
     @Environment(AppState.self) private var appState
     @Environment(\.zoomNamespace) private var zoomNamespace
     @Environment(\.oledPureBlack) private var oledPureBlack
@@ -32,12 +33,14 @@ public struct SwipeDeckView: View {
     public var body: some View {
         ZStack {
             LinearGradient(
-                colors: oledPureBlack && colorScheme == .dark
+                colors: readingAppearance.readingPalette != nil
+                ? [readingAppearance.surfaceColor(.page), readingAppearance.surfaceColor(.page)]
+                : oledPureBlack && colorScheme == .dark
                 ? [Color.black, Color.black]
                 : [
-                    Color(.systemGroupedBackground),
+                    readingAppearance.surfaceColor(.page),
                     appState.settings.accentColor.opacity(0.06),
-                    Color(.systemGroupedBackground)
+                    readingAppearance.surfaceColor(.page)
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
@@ -358,6 +361,7 @@ private struct SwipeCoverFlowMotionModifier: ViewModifier, @MainActor Animatable
 }
 
 private struct SwipeFeedCardItemView: View {
+    @Environment(\.readingAppearance) private var readingAppearance
     let card: SwipeFeedCard
     let isFrontCard: Bool
     let cardWidth: CGFloat
@@ -558,7 +562,7 @@ private struct SwipeFeedCardItemView: View {
         .c001CardStyle(cornerRadius: 28)
         .background {
             RoundedRectangle(cornerRadius: 28, style: .continuous)
-                .fill(Color(.secondarySystemGroupedBackground))
+                .fill(readingAppearance.surfaceColor(.card))
                 .shadow(color: .black.opacity(0.06), radius: 8, x: 0, y: 3)
         }
         .overlay {
