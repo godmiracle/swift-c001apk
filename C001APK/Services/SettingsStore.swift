@@ -132,6 +132,57 @@ public struct CustomThemeColorRGB: Codable, Equatable, Sendable {
     }
 }
 
+// MARK: - Reading preferences
+/// 本机阅读偏好；不影响账号、首页或其他设备。
+public enum ReadingSortPreference: String, CaseIterable, Identifiable, Sendable {
+    case latest, original, popular
+
+    public enum Scope: String {
+        case reply = "settings.defaultReplySort"
+        case discussion = "settings.defaultDiscussionSort"
+    }
+
+    public var id: String { rawValue }
+    public var replyLabel: String {
+        switch self {
+        case .latest: "最新发布"
+        case .original: "默认排序"
+        case .popular: "热门评论"
+        }
+    }
+    public var discussionLabel: String {
+        switch self {
+        case .latest: "最新发布"
+        case .original: "最新回复"
+        case .popular: "热门讨论"
+        }
+    }
+    // 仅映射至原有三种排序，持久化值独立于服务端参数。
+    var sortID: String {
+        switch self {
+        case .latest: "dateline_desc"
+        case .original: "lastupdate_desc"
+        case .popular: "popular"
+        }
+    }
+
+    static func load(_ scope: Scope, from defaults: UserDefaults = .standard) -> Self {
+        defaults.string(forKey: scope.rawValue).flatMap(Self.init(rawValue:)) ?? .latest
+    }
+
+    func save(_ scope: Scope, to defaults: UserDefaults = .standard) {
+        defaults.set(rawValue, forKey: scope.rawValue)
+    }
+}
+
+enum ProductReadingPreference {
+    static let key = "settings.productDiscussionOnly"
+    static func load(from defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: key) as? Bool ?? false
+    }
+}
+
+// MARK: - Settings store
 @MainActor
 @Observable
 public final class SettingsStore {
@@ -202,6 +253,15 @@ public final class SettingsStore {
 
     public var showSearchHotRanking: Bool {
         didSet { defaults.set(showSearchHotRanking, forKey: "settings.showSearchHotRanking") }
+    }
+    public var defaultReplySort: ReadingSortPreference {
+        didSet { defaultReplySort.save(.reply, to: defaults) }
+    }
+    public var defaultDiscussionSort: ReadingSortPreference {
+        didSet { defaultDiscussionSort.save(.discussion, to: defaults) }
+    }
+    public var productDiscussionOnly: Bool {
+        didSet { defaults.set(productDiscussionOnly, forKey: ProductReadingPreference.key) }
     }
     public var foldCoinReplies: Bool {
         didSet { defaults.set(foldCoinReplies, forKey: "settings.foldCoinReplies") }
@@ -349,6 +409,9 @@ public final class SettingsStore {
         self.showEmoji = defaults.object(forKey: "settings.showEmoji") as? Bool ?? true
         self.showSearchHotWords = defaults.object(forKey: "settings.showSearchHotWords") as? Bool ?? true
         self.showSearchHotRanking = defaults.object(forKey: "settings.showSearchHotRanking") as? Bool ?? true
+        self.defaultReplySort = ReadingSortPreference.load(.reply, from: defaults)
+        self.defaultDiscussionSort = ReadingSortPreference.load(.discussion, from: defaults)
+        self.productDiscussionOnly = ProductReadingPreference.load(from: defaults)
         self.foldCoinReplies = defaults.bool(forKey: "settings.foldCoinReplies")
         self.mediaDisplayStyle = MediaDisplayStyle(rawValue: defaults.integer(forKey: "settings.mediaDisplayStyle")) ?? .stackedCards
         self.disableHDR = defaults.bool(forKey: "settings.disableHDR")

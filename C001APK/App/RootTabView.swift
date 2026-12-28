@@ -224,6 +224,7 @@ public struct RootTabView: View {
 }
 
 public struct AppRouteDestinationView: View {
+    @Environment(AppState.self) private var appState
     public let route: AppRoute
     public let zoomNamespace: Namespace.ID?
 
@@ -250,7 +251,7 @@ public struct AppRouteDestinationView: View {
         case let .product(id, initialTitle, transitionID):
             ProductDetailView(productID: id, initialTitle: initialTitle)
                 .c001NativeTopBar()
-                .applyZoomTransition(sourceID: transitionID, in: zoomNamespace)
+                .applyZoomTransition(sourceID: appState.settings.productDiscussionOnly ? nil : transitionID, in: zoomNamespace)
         case let .app(id, initialTitle, transitionID):
             AppDetailView(appID: id, initialTitle: initialTitle)
                 .c001NativeTopBar()
