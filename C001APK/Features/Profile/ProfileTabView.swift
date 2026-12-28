@@ -84,6 +84,7 @@ public struct ProfileTabView: View {
                     .padding(.vertical, 4)
                 }
             }
+            .c001ReadingListRows()
 
             Section {
                 let profile = appState.currentUserProfile
@@ -141,6 +142,7 @@ public struct ProfileTabView: View {
                 }
                 .padding(.vertical, 4)
             }
+            .c001ReadingListRows()
 
             Section("我的内容") {
                 zoomRouteRow(title: "我的关注（动态与板块）", systemImage: "person.2", key: "followFeed") { id in
@@ -170,6 +172,7 @@ public struct ProfileTabView: View {
                     .myReplies(transitionID: id)
                 }
             }
+            .c001ReadingListRows()
 
             Section("发现") {
                 zoomRouteRow(title: "分区与发现广场", systemImage: "square.grid.2x2", key: "partitionHub") { id in
@@ -188,6 +191,7 @@ public struct ProfileTabView: View {
                     .page(link: "V9_HOME_TAB_RANKING", title: "热榜", transitionID: id)
                 }
             }
+            .c001ReadingListRows()
 
             Section("账号与设置") {
                 zoomRouteRow(
@@ -205,7 +209,9 @@ public struct ProfileTabView: View {
                     .about(transitionID: id)
                 }
             }
+            .c001ReadingListRows()
         }
+        .c001ReadingListPage()
         .listStyle(.insetGrouped)
         .navigationTitle("我的")
         .navigationBarTitleDisplayMode(.inline)

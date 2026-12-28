@@ -3,6 +3,7 @@ import SwiftUI
 import UIKit
 
 public struct FeedDetailView: View {
+    @Environment(\.readingAppearance) private var readingAppearance
     public let feedID: String
     public let scrollToComments: Bool
 
@@ -1155,7 +1156,7 @@ public struct FeedDetailView: View {
             }
         }
         .padding(10)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(readingAppearance.surfaceColor(.card), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .applyZoomSource(id: goodsSourceID, in: zoomNamespace, cornerRadius: 12)
         .onTapGesture {

@@ -12,6 +12,7 @@ struct C001APKApp: App {
         WindowGroup {
             RootTabView()
                 .environment(appState)
+                .environment(\.readingAppearance, appState.settings.appearanceMode)
                 .tint(appState.settings.accentColor)
                 .preferredColorScheme(appState.settings.appearanceMode.colorScheme)
                 .task {

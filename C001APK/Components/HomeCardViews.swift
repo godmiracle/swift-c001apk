@@ -119,6 +119,7 @@ public struct HomeRowRenderer: View {
 // MARK: - Specific Card Views
 
 struct BannerCarouselView: View {
+    @Environment(\.readingAppearance) private var readingAppearance
     let banners: [HomeBanner]
     @Environment(AppState.self) private var appState
     @Environment(\.zoomNamespace) private var zoomNamespace
@@ -187,7 +188,7 @@ struct BannerCarouselView: View {
                     }()
                     let tid = isPrimarySlot ? "banner-\(transitionSeed)-\(idx)" : "banner-\(transitionSeed)-slot-\(rawSlot)"
                     let itemSize = cardSize(at: idx, maxStageWidth: stageWidth)
-                    Color(.secondarySystemGroupedBackground)
+                    readingAppearance.surfaceColor(.card)
                         .frame(width: itemSize.width, height: itemSize.height)
                         .overlay {
                             RemoteImageView(
@@ -382,6 +383,7 @@ struct BannerCarouselView: View {
 }
 
 struct SingleImageLinkCardView: View {
+    @Environment(\.readingAppearance) private var readingAppearance
     let imageURL: String
     let title: String
     let subtitle: String
@@ -404,7 +406,7 @@ struct SingleImageLinkCardView: View {
                 appState.openRawLink(targetURL, title: title, transitionID: tid)
             }
         } label: {
-            Color(.secondarySystemGroupedBackground)
+            readingAppearance.surfaceColor(.card)
                 .aspectRatio(effectiveAspectRatio, contentMode: .fit)
                 .frame(maxWidth: .infinity)
                 .overlay {
@@ -581,6 +583,7 @@ public struct IconLinksScrollView: View {
 }
 
 struct ImageTextSectionsView: View {
+    @Environment(\.readingAppearance) private var readingAppearance
     let sections: [HomeSection]
     @Environment(AppState.self) private var appState
     @Environment(\.zoomNamespace) private var zoomNamespace
@@ -649,7 +652,7 @@ struct ImageTextSectionsView: View {
                     }()
                     let tid = isPrimarySlot ? "section-\(transitionSeed)-\(idx)" : "section-\(transitionSeed)-slot-\(rawSlot)"
                     let itemSize = cardSize(at: idx, maxStageWidth: stageWidth)
-                    Color(.secondarySystemGroupedBackground)
+                    readingAppearance.surfaceColor(.card)
                         .frame(width: itemSize.width, height: itemSize.height)
                         .overlay {
                             RemoteImageView(
@@ -1607,6 +1610,7 @@ public struct DyhRowView: View {
 }
 
 public struct GoodsRankingCardView: View {
+    @Environment(\.readingAppearance) private var readingAppearance
     public let item: GoodsRankingItem
     @Environment(AppState.self) private var appState
     @Environment(\.zoomNamespace) private var zoomNamespace
@@ -1691,7 +1695,7 @@ public struct GoodsRankingCardView: View {
                                         .frame(height: 76)
                                         .frame(maxWidth: .infinity)
                                         .padding(6)
-                                        .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                        .background(readingAppearance.surfaceColor(.nested), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                                     Text("TOP \(prod.rank)")
                                         .font(.system(size: 10, weight: .heavy, design: .rounded))

@@ -45,12 +45,22 @@ public struct SettingsView: View {
                     supportsOpacity: false
                 )
 
-                Picker("深色模式", selection: $settings.appearanceMode) {
+                Picker("阅读背景", selection: $settings.appearanceMode) {
                     ForEach(AppearanceMode.allCases) { mode in
-                        Text(mode.label).tag(mode)
+                        HStack {
+                            Circle()
+                                .fill(mode.swatchColor)
+                                .overlay { Circle().strokeBorder(Color.primary.opacity(0.18), lineWidth: 1) }
+                                .frame(width: 16, height: 16)
+                            Text(mode.label)
+                        }
+                        .tag(mode)
                     }
                 }
-                Toggle("OLED 纯黑深色背景", isOn: $settings.useOledPureBlackDarkMode)
+                ReadingThemePreview(mode: settings.appearanceMode, oled: settings.useOledPureBlackDarkMode)
+                if settings.appearanceMode.supportsOLED {
+                    Toggle("OLED 纯黑深色背景", isOn: $settings.useOledPureBlackDarkMode)
+                }
 
                 Button("编辑主页顶部分类顺序与显隐") {
                     showTabEditor = true
@@ -82,6 +92,7 @@ public struct SettingsView: View {
                 Toggle("不写东西（隐藏发布按钮）", isOn: $settings.hideHomePublishButton)
                 Toggle("触感反馈", isOn: $settings.enableHapticFeedback)
             }
+            .c001ReadingListRows()
 
             Section("阅读与评论") {
 
@@ -99,6 +110,7 @@ public struct SettingsView: View {
                 Toggle("显示酷安表情", isOn: $settings.showEmoji)
                 Toggle("自动折叠酷币表情评论", isOn: $settings.foldCoinReplies)
             }
+            .c001ReadingListRows()
 
             Section {
                 Picker("帖子回复默认排序", selection: $settings.defaultReplySort) {
@@ -118,11 +130,13 @@ public struct SettingsView: View {
             } footer: {
                 Text("讨论排序适用于话题、数码和应用详情。重新进入页面时生效，页面内手动排序不改变默认设置。开启纯讨论后，隐藏对应页面的其他栏目及横向分页，使用原生返回手势。")
             }
+            .c001ReadingListRows()
 
             Section("搜索页") {
                 Toggle("加载并显示热门搜索", isOn: $settings.showSearchHotWords)
                 Toggle("加载并显示酷安热榜", isOn: $settings.showSearchHotRanking)
             }
+            .c001ReadingListRows()
 
             Section("图片与媒体") {
                 Picker("多图展示样式", selection: $settings.mediaDisplayStyle) {
@@ -135,6 +149,7 @@ public struct SettingsView: View {
                 Toggle("实况图片大图默认循环播放", isOn: $settings.livePhotoLoopPlay)
                 Toggle("我不想看 HDR", isOn: $settings.disableHDR)
             }
+            .c001ReadingListRows()
 
             Section {
                 Picker("收藏写入位置", selection: $settings.defaultFavoriteTarget) {
@@ -168,6 +183,7 @@ public struct SettingsView: View {
             } footer: {
                 Text("收藏与关注默认仅写入本机（防风控推荐）；登录账号后可在上方切换同步至云端，游客模式仅写入本机。关闭云端读取可最大程度减少风控。")
             }
+            .c001ReadingListRows()
 
             Section("内容屏蔽") {
                 NavigationLink(value: AppRoute.contentFilterSettings()) {
@@ -195,12 +211,14 @@ public struct SettingsView: View {
                     }
                 }
             }
+            .c001ReadingListRows()
 
             Section("浏览与隐私") {
                 Toggle("记录本机浏览历史", isOn: $settings.recordHistory)
                 Toggle("自动读取剪贴板酷安链接跳转", isOn: $settings.autoDetectClipboardLink)
                 Toggle("使用系统浏览器打开外部链接", isOn: $settings.openInBrowser)
             }
+            .c001ReadingListRows()
 
             Section("存储与更新") {
                 LabeledContent("当前安装版本", value: InstalledAppVersion.current.label)
@@ -243,6 +261,7 @@ public struct SettingsView: View {
                     }
                 }
             }
+            .c001ReadingListRows()
 
             Section("协议与设备") {
                 NavigationLink(value: AppRoute.deviceIdentity()) {
@@ -252,6 +271,7 @@ public struct SettingsView: View {
                     Text("客户端协议参数")
                 }
             }
+            .c001ReadingListRows()
 
             Section {
                 Button("重新打开使用引导") {
@@ -261,7 +281,9 @@ public struct SettingsView: View {
                     Text("账号管理")
                 }
             }
+            .c001ReadingListRows()
         }
+        .c001ReadingListPage()
         .navigationTitle("设置")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showTabEditor) {
@@ -338,5 +360,43 @@ public struct SettingsView: View {
                 appState.settings.brandPresetIndex = BrandPreset.customID
             }
         )
+    }
+}
+
+
+// 使用与正文完全相同的语义色，切换后即时预览；不依赖图片或网络。
+private struct ReadingThemePreview: View {
+    let mode: AppearanceMode
+    let oled: Bool
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("阅读预览")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("把阅读留给内容")
+                    .font(.subheadline.weight(.semibold))
+                Text("正文、评论和话题卡片使用同一套背景配色。")
+                    .font(.footnote)
+                    .foregroundStyle(.primary)
+                Text("引用与嵌套内容")
+                    .font(.caption)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(mode.surfaceColor(.nested), in: RoundedRectangle(cornerRadius: 8))
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(mode.surfaceColor(.card), in: RoundedRectangle(cornerRadius: 12))
+        }
+        .padding(10)
+        .background(
+            mode.supportsOLED && oled && scheme == .dark ? Color.black : mode.surfaceColor(.page),
+            in: RoundedRectangle(cornerRadius: 14)
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("当前阅读背景预览：\(mode.label)")
     }
 }

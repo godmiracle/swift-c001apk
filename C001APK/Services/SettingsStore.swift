@@ -4,10 +4,15 @@ import Observation
 import SwiftUI
 import UIKit
 
+// MARK: - Reading appearance
+// 原有 0/1/2 持久化值不可更改；新主题依次追加，升级后沿用用户已有外观。
 public enum AppearanceMode: Int, CaseIterable, Codable, Identifiable, Sendable {
     case system = 0
     case light = 1
     case dark = 2
+    case eyeComfort = 3
+    case parchment = 4
+    case mistGray = 5
 
     public var id: Int { rawValue }
 
@@ -16,15 +21,85 @@ public enum AppearanceMode: Int, CaseIterable, Codable, Identifiable, Sendable {
         case .system: return "跟随系统"
         case .light: return "始终浅色"
         case .dark: return "始终深色"
+        case .eyeComfort: return "护眼绿"
+        case .parchment: return "羊皮纸"
+        case .mistGray: return "雾灰"
         }
     }
 
     public var colorScheme: ColorScheme? {
         switch self {
         case .system: return nil
-        case .light: return .light
+        case .light, .eyeComfort, .parchment, .mistGray: return .light
         case .dark: return .dark
         }
+    }
+
+    // 单一语义配色源：页面 / 内容卡片 / 引用等嵌套内容。
+    // 自定义主题固定浅色字色语义，不受系统深色设置影响。
+    public var readingPalette: ReadingPalette? {
+        switch self {
+        case .system, .light, .dark: return nil
+        case .eyeComfort: return .init(page: 0xE1EDDD, card: 0xEFF6EB, nested: 0xD7E7D2)
+        case .parchment: return .init(page: 0xEFE4D1, card: 0xFAF2E3, nested: 0xE8DAC0)
+        case .mistGray: return .init(page: 0xE4E8ED, card: 0xF3F5F8, nested: 0xDCE1E8)
+        }
+    }
+
+    public var supportsOLED: Bool { self == .system || self == .dark }
+
+    static func load(from defaults: UserDefaults = .standard) -> Self {
+        Self(rawValue: defaults.integer(forKey: "settings.appearanceMode")) ?? .system
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        defaults.set(rawValue, forKey: "settings.appearanceMode")
+    }
+
+    public func surfaceColor(_ role: ReadingSurface) -> Color {
+        if let readingPalette {
+            return ReadingPalette.color(readingPalette.hex(for: role))
+        }
+        switch role {
+        case .page: return Color(.systemGroupedBackground)
+        case .card: return Color(.secondarySystemGroupedBackground)
+        case .nested: return Color(.tertiarySystemGroupedBackground)
+        case .inset: return Color(.secondarySystemBackground)
+        }
+    }
+
+    // 固定浅深色选项的色样不跟随当前页面，以免选择器全部显示相同颜色。
+    var swatchColor: Color {
+        if let readingPalette { return ReadingPalette.color(readingPalette.page) }
+        switch self {
+        case .light: return ReadingPalette.color(0xF2F2F7)
+        case .dark: return ReadingPalette.color(0x1C1C1E)
+        default: return Color(.systemGroupedBackground)
+        }
+    }
+}
+
+public enum ReadingSurface: Sendable {
+    case page, card, nested, inset
+}
+
+public struct ReadingPalette: Equatable, Sendable {
+    public let page: UInt32
+    public let card: UInt32
+    public let nested: UInt32
+
+    public func hex(for role: ReadingSurface) -> UInt32 {
+        switch role {
+        case .page: page
+        case .card: card
+        case .nested, .inset: nested
+        }
+    }
+
+    public static func color(_ hex: UInt32) -> Color {
+        Color(.sRGB, red: Double((hex >> 16) & 255) / 255,
+              green: Double((hex >> 8) & 255) / 255,
+              blue: Double(hex & 255) / 255, opacity: 1)
     }
 }
 
@@ -196,7 +271,7 @@ public final class SettingsStore {
     private let defaults = UserDefaults.standard
 
     public var appearanceMode: AppearanceMode {
-        didSet { defaults.set(appearanceMode.rawValue, forKey: "settings.appearanceMode") }
+        didSet { appearanceMode.save(to: defaults) }
     }
     public var brandPresetIndex: Int {
         didSet { defaults.set(brandPresetIndex, forKey: "settings.brandPresetIndex") }
@@ -382,7 +457,7 @@ public final class SettingsStore {
     }
 
     public init() {
-        self.appearanceMode = AppearanceMode(rawValue: defaults.integer(forKey: "settings.appearanceMode")) ?? .system
+        self.appearanceMode = AppearanceMode.load(from: defaults)
         self.brandPresetIndex = defaults.integer(forKey: "settings.brandPresetIndex")
         if let colorData = defaults.data(forKey: "settings.customAccentColor"),
            let decodedColor = try? JSONDecoder().decode(CustomThemeColorRGB.self, from: colorData) {

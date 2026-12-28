@@ -20,7 +20,16 @@ private struct OledPureBlackKey: EnvironmentKey {
     static let defaultValue: Bool = false
 }
 
+private struct ReadingAppearanceKey: EnvironmentKey {
+    static let defaultValue: AppearanceMode = .system
+}
+
 public extension EnvironmentValues {
+    var readingAppearance: AppearanceMode {
+        get { self[ReadingAppearanceKey.self] }
+        set { self[ReadingAppearanceKey.self] = newValue }
+    }
+
     var zoomNamespace: Namespace.ID? {
         get { self[ZoomNamespaceKey.self] }
         set { self[ZoomNamespaceKey.self] = newValue }
@@ -44,12 +53,13 @@ public extension EnvironmentValues {
 
 public struct C001PageBackgroundModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.readingAppearance) private var readingAppearance
     @Environment(\.oledPureBlack) private var oledPureBlack
 
     public func body(content: Content) -> some View {
-        let bg: Color = (colorScheme == .dark && oledPureBlack)
+        let bg: Color = (readingAppearance.supportsOLED && colorScheme == .dark && oledPureBlack)
             ? .black
-            : Color(.systemGroupedBackground)
+            : readingAppearance.surfaceColor(.page)
         content.background(bg.ignoresSafeArea())
     }
 }
@@ -57,11 +67,12 @@ public struct C001PageBackgroundModifier: ViewModifier {
 public struct C001CardStyleModifier: ViewModifier {
     let cornerRadius: CGFloat
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.readingAppearance) private var readingAppearance
 
     public func body(content: Content) -> some View {
         content
             .background(
-                Color(.secondarySystemGroupedBackground),
+                readingAppearance.surfaceColor(.card),
                 in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             )
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
@@ -78,11 +89,12 @@ public struct C001CardStyleModifier: ViewModifier {
 public struct C001NestedSurfaceModifier: ViewModifier {
     let cornerRadius: CGFloat
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.readingAppearance) private var readingAppearance
 
     public func body(content: Content) -> some View {
         content
             .background(
-                Color(.tertiarySystemGroupedBackground),
+                readingAppearance.surfaceColor(.nested),
                 in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             )
             .overlay {
@@ -95,7 +107,40 @@ public struct C001NestedSurfaceModifier: ViewModifier {
     }
 }
 
+// 原生 List/Form 仅在选择自定义阅读主题时着色；系统、浅色、深色保持原行为。
+private struct C001ReadingListPageModifier: ViewModifier {
+    @Environment(\.readingAppearance) private var readingAppearance
+
+    func body(content: Content) -> some View {
+        let isCustom = readingAppearance.readingPalette != nil
+        // 真机 Form/List 会缓存 Section 背景，主题切换时只刷新这两个原生列表。
+        // 设置入口位于顶部，外层导航与业务阅读列表身份保持不变。
+        content
+            .id(readingAppearance)
+            .scrollContentBackground(isCustom ? .hidden : .automatic)
+            .background((isCustom ? readingAppearance.surfaceColor(.page) : Color.clear).ignoresSafeArea())
+    }
+}
+
+private struct C001ReadingListRowsModifier: ViewModifier {
+    @Environment(\.readingAppearance) private var readingAppearance
+
+    func body(content: Content) -> some View {
+        content.listRowBackground(
+            readingAppearance.readingPalette == nil ? nil : readingAppearance.surfaceColor(.card)
+        )
+    }
+}
+
 public extension View {
+    func c001ReadingListPage() -> some View {
+        modifier(C001ReadingListPageModifier())
+    }
+
+    func c001ReadingListRows() -> some View {
+        modifier(C001ReadingListRowsModifier())
+    }
+
     @ViewBuilder
     func applyZoomSource(id: String?, in namespace: Namespace.ID?, cornerRadius: CGFloat? = nil) -> some View {
         if let id, let namespace {
