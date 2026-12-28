@@ -59,6 +59,96 @@ enum DiscussionSortDefaultsTests {
         precondition(!ProductReadingPreference.load(from: restored))
         print("33/33 reading preference and discussion tab policy checks passed")
         try await firstPageScenarios()
+        topicDestinationScenarios()
+        try await emptyFirstPageScenarios()
+    }
+
+    static func topicDestinationScenarios() {
+        typealias Policy = TopicReadingDestinationPolicy
+        let fallback = HomeSection(id: "all_topic_feeds", title: "讨论", subtitle: "", url: "", style: "")
+        let essence = HomeSection(id: "essence", title: "精华", subtitle: "e", url: "offline://e", style: "")
+        let news = HomeSection(id: "news", title: "新机动态", subtitle: "n", url: "offline://n", style: "")
+        let discussion = HomeSection(id: "all_topic_feeds", title: "讨论", subtitle: "", url: "offline://discussion", style: "")
+        precondition(Policy.boundProductID("781234") == "781234")
+        precondition(Policy.boundProductID(" 781234 ") == "781234")
+        for invalid in ["", "0", "000", "iphoneAir", "-1", "123/456", "1.0", "１２３"] {
+            precondition(Policy.boundProductID(invalid) == nil)
+        }
+        precondition(Policy.fallbackProductID("781234", initialPage: true, isEmpty: true) == "781234")
+        precondition(Policy.fallbackProductID("781234", initialPage: true, isEmpty: false) == nil)
+        precondition(Policy.fallbackProductID("781234", initialPage: false, isEmpty: true) == nil)
+        precondition(Policy.fallbackProductID("0", initialPage: true, isEmpty: true) == nil)
+        let tabs = [essence, news]
+        precondition(Policy.resolvedTabs(tabs, selected: "新机动态", discussionOnly: true, fallback: fallback) == [news])
+        precondition(Policy.resolvedTabs(tabs, selected: "offline://n", discussionOnly: true, fallback: fallback) == [news])
+        precondition(Policy.resolvedTabs(tabs, selected: "n", discussionOnly: true, fallback: fallback) == [news])
+        precondition(Policy.resolvedTabs(tabs, selected: "unknown", discussionOnly: true, fallback: fallback) == [essence])
+        precondition(Policy.resolvedTabs(tabs, selected: "新机动态", discussionOnly: false, fallback: fallback) == tabs)
+        precondition(Policy.resolvedTabs(tabs + [discussion], selected: "精华", discussionOnly: true, fallback: fallback) == [discussion])
+        precondition(Policy.resolvedTabs([], selected: "", discussionOnly: true, fallback: fallback) == [fallback])
+        precondition(Policy.canRevealOtherTabs(tabs))
+        precondition(!Policy.canRevealOtherTabs([news]))
+        precondition(!Policy.canRevealOtherTabs(tabs + [discussion]))
+        precondition(Policy.replacingTop(["feed", "topic"], expected: "topic", replacement: "product", isSameDestination: { $0 == "product" }) == ["feed", "product"])
+        precondition(Policy.replacingTop(["product", "topic"], expected: "topic", replacement: "product", isSameDestination: { $0 == "product" }) == ["product"])
+        precondition(Policy.replacingTop(["feed", "other"], expected: "topic", replacement: "product", isSameDestination: { $0 == "product" }) == nil)
+        precondition(Policy.replacingTop([String](), expected: "topic", replacement: "product", isSameDestination: { $0 == "product" }) == nil)
+        print("PASS: 28 bound-product, actual-topic-tab, reveal and stack-replacement checks")
+    }
+
+    // 首次返回空、手动选择却有内容；真实菜单与已存在的讨论选项分别验收。
+    @MainActor static func emptyFirstPageScenarios() async throws {
+        let initial = HomeSection(id: "dateline_desc", title: "最新发布", subtitle: "", url: "", style: "")
+        let reply = HomeSection(id: "lastupdate_desc", title: "最新回复", subtitle: "", url: "", style: "")
+        let menuLatest = HomeSection(id: "opaque-latest", title: "最新", subtitle: "", url: "offline://latest", style: "")
+        let menuReply = HomeSection(id: "opaque-reply", title: "最新回复", subtitle: "", url: "offline://reply", style: "")
+        let menu = [menuLatest, menuReply]
+        let empty = HomeFeedRow.linkBar(id: "sortbar-fixture-最新", links: menu)
+        var calls: [HomeSection?] = []
+        let recovered = try await DiscussionFirstPage.load(initial: initial, preference: .latest, applyPreference: true) { choice in
+            calls.append(choice)
+            return calls.count == 1 ? [empty] : [.row("recovered")]
+        }
+        precondition(calls == [initial, menuLatest] && recovered.selectedID == menuLatest.id && recovered.rows == [.row("recovered")])
+        calls = []
+        let sameMenu = try await DiscussionFirstPage.load(initial: menuLatest, preference: .latest, applyPreference: true) { choice in
+            calls.append(choice); return calls.count == 1 ? [empty] : [.row("reply")]
+        }
+        precondition(calls == [menuLatest, menuReply] && sameMenu.selectedID == menuReply.id && sameMenu.rows == [.row("reply")])
+        calls = []
+        let known = try await DiscussionFirstPage.load(initial: initial, preference: .latest, applyPreference: true, emptyRecoveryOptions: [initial, reply]) { choice in
+            calls.append(choice); return calls.count == 1 ? [] : [.row("reply")]
+        }
+        precondition(calls == [initial, reply] && known.selectedID == reply.id && known.rows == [.row("reply")])
+        calls = []
+        let unknown = try await DiscussionFirstPage.load(initial: nil, preference: .latest, applyPreference: true) { choice in
+            calls.append(choice); return []
+        }
+        precondition(calls == [nil] && unknown.rows.isEmpty)
+        calls = []
+        let manual = try await DiscussionFirstPage.load(initial: menuLatest, preference: .latest, applyPreference: false, emptyRecoveryOptions: [initial, reply]) { choice in
+            calls.append(choice); return [empty]
+        }
+        precondition(calls == [menuLatest] && manual.rows.isEmpty)
+        calls = []
+        let trulyEmpty = try await DiscussionFirstPage.load(initial: initial, preference: .latest, applyPreference: true) { choice in
+            calls.append(choice); return [empty]
+        }
+        precondition(calls.count == 2 && trulyEmpty.rows.isEmpty && trulyEmpty.selectedID == menuLatest.id)
+        calls = []
+        let keepOld = try await DiscussionFirstPage.load(initial: initial, preference: .latest, applyPreference: true) { choice in
+            calls.append(choice)
+            return calls.count == 1 ? [.linkBar(id: "sortbar-fixture-最新回复", links: menu), .row("old")] : [empty]
+        }
+        precondition(calls == [initial, menuLatest] && keepOld.rows == [.row("old")] && keepOld.selectedID == menuReply.id)
+        calls = []
+        let error = try await DiscussionFirstPage.load(initial: initial, preference: .latest, applyPreference: true) { choice in
+            calls.append(choice)
+            if calls.count == 2 { throw FixtureError.failed }
+            return [empty]
+        }
+        precondition(calls.count == 2 && error.rows.isEmpty && error.selectedID == menuLatest.id)
+        print("PASS: 8 first-empty recovery, real menu, safe alternate and nonempty preservation checks")
     }
 
     // 用脚本抽取的真实 DiscussionFirstPage 编排器执行；数据和链接全部为离线样例。

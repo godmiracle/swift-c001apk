@@ -77,7 +77,7 @@ public struct EngagementListView: View {
                 }
             }
             .navigationDestination(for: AppRoute.self) { route in
-                AppRouteDestinationView(route: route, zoomNamespace: nil)
+                AppRouteDestinationView(route: route, zoomNamespace: nil, navigationPath: $navPath)
             }
             .task {
                 guard !hasLoaded else { return }
