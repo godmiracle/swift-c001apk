@@ -201,7 +201,7 @@ public struct ProfileTabView: View {
                 zoomRouteRow(title: "内容屏蔽与过滤", systemImage: "line.3.horizontal.decrease.circle", key: "filter") { id in
                     .contentFilterSettings(transitionID: id)
                 }
-                zoomRouteRow(title: "关于 Swift C001APK", systemImage: "info.circle", key: "about") { id in
+                zoomRouteRow(title: "关于酷览", systemImage: "info.circle", key: "about") { id in
                     .about(transitionID: id)
                 }
             }
