@@ -182,6 +182,13 @@ enum ProductReadingPreference {
     }
 }
 
+enum TopicReadingPreference {
+    static let key = "settings.topicDiscussionOnly"
+    static func load(from defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: key) as? Bool ?? false
+    }
+}
+
 // MARK: - Settings store
 @MainActor
 @Observable
@@ -259,6 +266,9 @@ public final class SettingsStore {
     }
     public var defaultDiscussionSort: ReadingSortPreference {
         didSet { defaultDiscussionSort.save(.discussion, to: defaults) }
+    }
+    public var topicDiscussionOnly: Bool {
+        didSet { defaults.set(topicDiscussionOnly, forKey: TopicReadingPreference.key) }
     }
     public var productDiscussionOnly: Bool {
         didSet { defaults.set(productDiscussionOnly, forKey: ProductReadingPreference.key) }
@@ -411,6 +421,7 @@ public final class SettingsStore {
         self.showSearchHotRanking = defaults.object(forKey: "settings.showSearchHotRanking") as? Bool ?? true
         self.defaultReplySort = ReadingSortPreference.load(.reply, from: defaults)
         self.defaultDiscussionSort = ReadingSortPreference.load(.discussion, from: defaults)
+        self.topicDiscussionOnly = TopicReadingPreference.load(from: defaults)
         self.productDiscussionOnly = ProductReadingPreference.load(from: defaults)
         self.foldCoinReplies = defaults.bool(forKey: "settings.foldCoinReplies")
         self.mediaDisplayStyle = MediaDisplayStyle(rawValue: defaults.integer(forKey: "settings.mediaDisplayStyle")) ?? .stackedCards

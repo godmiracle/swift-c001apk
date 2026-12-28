@@ -111,11 +111,12 @@ public struct SettingsView: View {
                         Text(preference.discussionLabel).tag(preference)
                     }
                 }
+                Toggle("话题页仅显示讨论", isOn: $settings.topicDiscussionOnly)
                 Toggle("数码页仅显示讨论", isOn: $settings.productDiscussionOnly)
             } header: {
                 Text("阅读偏好")
             } footer: {
-                Text("讨论排序适用于话题、数码和应用详情。重新进入页面时生效，页面内手动排序不改变默认设置。开启数码纯讨论后，隐藏参数、到手价、点评等分类并使用原生返回手势。")
+                Text("讨论排序适用于话题、数码和应用详情。重新进入页面时生效，页面内手动排序不改变默认设置。开启纯讨论后，隐藏对应页面的其他栏目及横向分页，使用原生返回手势。")
             }
 
             Section("搜索页") {
