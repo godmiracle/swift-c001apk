@@ -117,37 +117,49 @@ public struct RootTabView: View {
             case .home:
                 NavigationStack(path: state.homeNavigationPath) {
                     HomeView()
-                        .navigationDestination(for: AppRoute.self, destination: destinationView)
+                        .navigationDestination(for: AppRoute.self) { route in
+                            destinationView(for: route, navigationPath: state.homeNavigationPath)
+                        }
                 }
             case .partition:
                 NavigationStack(path: state.partitionNavigationPath) {
                     PartitionHubView()
                         .c001NativeTopBar()
-                        .navigationDestination(for: AppRoute.self, destination: destinationView)
+                        .navigationDestination(for: AppRoute.self) { route in
+                            destinationView(for: route, navigationPath: state.partitionNavigationPath)
+                        }
                 }
             case .follow:
                 NavigationStack(path: state.followNavigationPath) {
                     FollowView(showsBackButton: false)
                         .c001NativeTopBar()
-                        .navigationDestination(for: AppRoute.self, destination: destinationView)
+                        .navigationDestination(for: AppRoute.self) { route in
+                            destinationView(for: route, navigationPath: state.followNavigationPath)
+                        }
                 }
             case .swipe:
                 NavigationStack(path: state.swipeNavigationPath) {
                     SwipeDeckView()
                         .c001NativeTopBar()
-                        .navigationDestination(for: AppRoute.self, destination: destinationView)
+                        .navigationDestination(for: AppRoute.self) { route in
+                            destinationView(for: route, navigationPath: state.swipeNavigationPath)
+                        }
                 }
             case .profile:
                 NavigationStack(path: state.profileNavigationPath) {
                     ProfileTabView()
                         .c001NativeTopBar()
-                        .navigationDestination(for: AppRoute.self, destination: destinationView)
+                        .navigationDestination(for: AppRoute.self) { route in
+                            destinationView(for: route, navigationPath: state.profileNavigationPath)
+                        }
                 }
             case .search:
                 NavigationStack(path: state.searchNavigationPath) {
                     SearchView()
                         .c001NativeTopBar()
-                        .navigationDestination(for: AppRoute.self, destination: destinationView)
+                        .navigationDestination(for: AppRoute.self) { route in
+                            destinationView(for: route, navigationPath: state.searchNavigationPath)
+                        }
                 }
             }
         }
@@ -218,8 +230,8 @@ public struct RootTabView: View {
     }
 
     @ViewBuilder
-    private func destinationView(for route: AppRoute) -> some View {
-        AppRouteDestinationView(route: route, zoomNamespace: appZoomNamespace)
+    private func destinationView(for route: AppRoute, navigationPath: Binding<[AppRoute]>) -> some View {
+        AppRouteDestinationView(route: route, zoomNamespace: appZoomNamespace, navigationPath: navigationPath)
     }
 }
 
@@ -227,10 +239,29 @@ public struct AppRouteDestinationView: View {
     @Environment(AppState.self) private var appState
     public let route: AppRoute
     public let zoomNamespace: Namespace.ID?
+    private let navigationPath: Binding<[AppRoute]>?
 
-    public init(route: AppRoute, zoomNamespace: Namespace.ID? = nil) {
+    public init(route: AppRoute, zoomNamespace: Namespace.ID? = nil, navigationPath: Binding<[AppRoute]>? = nil) {
         self.route = route
         self.zoomNamespace = zoomNamespace
+        self.navigationPath = navigationPath
+    }
+
+    private func replaceBoundTopic(productID: String, title: String) -> Bool {
+        guard !Task.isCancelled, let navigationPath else { return false }
+        let destination = AppRoute.product(id: productID, initialTitle: title)
+        guard let updated = TopicReadingDestinationPolicy.replacingTop(
+            navigationPath.wrappedValue, expected: route, replacement: destination,
+            isSameDestination: { previous in
+                if case let .product(id, _, _) = previous { return id == productID }
+                return false
+            }
+        ) else { return false }
+        // 保持一次导航深度，返回原列表/帖子，不留下一个中转话题页面。
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { navigationPath.wrappedValue = updated }
+        return true
     }
 
     public var body: some View {
@@ -245,7 +276,7 @@ public struct AppRouteDestinationView: View {
                 .c001NativeTopBar()
                 .applyZoomTransition(sourceID: transitionID, in: zoomNamespace)
         case let .topic(tag, transitionID):
-            TopicDetailView(tag: tag)
+            TopicDetailView(tag: tag, onBoundProduct: replaceBoundTopic)
                 .c001NativeTopBar()
                 .applyZoomTransition(sourceID: appState.settings.topicDiscussionOnly ? nil : transitionID, in: zoomNamespace)
         case let .product(id, initialTitle, transitionID):

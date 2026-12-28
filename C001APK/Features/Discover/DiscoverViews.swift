@@ -50,6 +50,60 @@ enum ProductDiscussionTabs {
     }
 }
 
+/// 只使用已返回的明确产品绑定与真实栏目，不以手机名称或标签文本猜测。
+enum TopicReadingDestinationPolicy {
+    static func boundProductID(_ raw: String) -> String? {
+        let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty,
+              id.utf8.allSatisfy({ (48...57).contains($0) }),
+              id.utf8.contains(where: { $0 != 48 }) else { return nil }
+        return id
+    }
+
+    // 绑定产品只是可靠的备用目的地，不代表正常话题的内容应该丢失。
+    static func fallbackProductID(_ raw: String, initialPage: Bool, isEmpty: Bool) -> String? {
+        guard initialPage, isEmpty else { return nil }
+        return boundProductID(raw)
+    }
+
+    static func defaultIndex(in tabs: [HomeSection], selected: String) -> Int? {
+        let selection = selected.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !selection.isEmpty, let index = tabs.firstIndex(where: {
+            [$0.id, $0.subtitle, $0.title, $0.url].contains(selection)
+        }) { return index }
+        return tabs.indices.first
+    }
+
+    static func resolvedTabs(
+        _ tabs: [HomeSection], selected: String, discussionOnly: Bool, fallback: HomeSection
+    ) -> [HomeSection] {
+        guard !tabs.isEmpty else { return [fallback] }
+        guard discussionOnly else { return tabs }
+        if let index = ProductDiscussionTabs.discussionIndex(ids: tabs.map(\.id), titles: tabs.map(\.title)) {
+            return [tabs[index]]
+        }
+        // 有真实栏目但没有独立讨论：保留真实的默认内容，不伪造一个新入口。
+        return defaultIndex(in: tabs, selected: selected).map { [tabs[$0]] } ?? [fallback]
+    }
+
+    static func canRevealOtherTabs(_ tabs: [HomeSection]) -> Bool {
+        tabs.count > 1 && ProductDiscussionTabs.discussionIndex(ids: tabs.map(\.id), titles: tabs.map(\.title)) == nil
+    }
+
+    /// 只替换发起导航的栈顶；离开页面、切换页面后迟到的结果不改写导航栈。
+    static func replacingTop<Route: Equatable>(
+        _ path: [Route], expected: Route, replacement: Route,
+        isSameDestination: (Route) -> Bool
+    ) -> [Route]? {
+        guard path.last == expected else { return nil }
+        var updated = path
+        updated.removeLast()
+        if let previous = updated.last, isSameDestination(previous) { return updated }
+        updated.append(replacement)
+        return updated
+    }
+}
+
 // MARK: - Choice chips
 
 private struct ChoiceChip: Identifiable, Hashable {
@@ -102,21 +156,43 @@ enum DiscussionFirstPage {
         initial: HomeSection?,
         preference: ReadingSortPreference,
         applyPreference: Bool,
+        emptyRecoveryOptions: [HomeSection] = [],
         fetch: (HomeSection?) async throws -> [HomeFeedRow]
     ) async throws -> Result {
         let first = SortBarExtractor.extract(from: try await fetch(initial))
         try Task.checkCancellation()
         let firstSelection = selectedID(in: first, requested: initial)
         let fallback = Result(rows: first.filteredRows, options: first.options, selectedID: firstSelection)
-        guard applyPreference, !first.options.isEmpty else { return fallback }
-        let options = first.options.map { DiscussionSortDefaults.Option(id: $0.id, title: $0.title, subtitle: $0.subtitle) }
-        guard let preferred = DiscussionSortDefaults.matchingIndex(options, preference: preference) else { return fallback }
-        let desired = first.options[preferred]
-        if firstSelection == desired.id { return fallback }
-        // 真实选项与初始请求不一致时沿用已有菜单读取路径。只尝试一次。
+        guard applyPreference else { return fallback }
+        let preferred = matchingOption(in: first.options, preference: preference)
+        var next: HomeSection?
+        if let preferred, firstSelection != preferred.id {
+            next = preferred
+        } else if first.filteredRows.isEmpty {
+            // 初次只得到空列表（可能附带排序菜单），实际菜单入口与初始默认请求不同。
+            // 即使显示的排序名称一致，也允许调用一次真实菜单，而不是让用户再手动点一遍。
+            let menuSelection = preferred ?? first.options.first(where: { $0.id == firstSelection })
+            if let menuSelection, !sameRequest(initial, menuSelection) {
+                next = menuSelection
+            } else {
+                // 仅使用页面已真实提供的菜单；无菜单时仅使用调用方现有可见的讨论排序。
+                let available = first.options.isEmpty ? emptyRecoveryOptions : first.options
+                for alternative in [preference, .latest, .original] {
+                    if let option = matchingOption(in: available, preference: alternative),
+                       !sameRequest(initial, option) {
+                        next = option
+                        break
+                    }
+                }
+            }
+        }
+        guard let desired = next else { return fallback }
+        // 每次初次加载最多额外执行一次已有排序选择，不循环、不伪造结果。
         do {
             let second = SortBarExtractor.extract(from: try await fetch(desired))
             try Task.checkCancellation()
+            // 不能为了符合偏好，把刚刚成功加载的内容替换成空列表。
+            guard !second.filteredRows.isEmpty else { return fallback }
             let confirmedOptions = second.options.isEmpty ? first.options : second.options
             let selected = selectedID(in: second, requested: desired)
             return Result(rows: second.filteredRows, options: confirmedOptions, selectedID: selected)
@@ -126,6 +202,17 @@ enum DiscussionFirstPage {
             // 仍保留已成功的第一屏与它真实对应的排序，不冒称切换成功。
             return fallback
         }
+    }
+
+    private static func matchingOption(in entries: [HomeSection], preference: ReadingSortPreference) -> HomeSection? {
+        let options = entries.map { DiscussionSortDefaults.Option(id: $0.id, title: $0.title, subtitle: $0.subtitle) }
+        return DiscussionSortDefaults.matchingIndex(options, preference: preference).map { entries[$0] }
+    }
+
+    private static func sameRequest(_ initial: HomeSection?, _ candidate: HomeSection) -> Bool {
+        guard let initial else { return false }
+        if !initial.url.isEmpty || !candidate.url.isEmpty { return initial.url == candidate.url }
+        return initial.id == candidate.id
     }
 
     private static func selectedID(in page: SortBarExtractor.Result, requested: HomeSection?) -> String? {
@@ -156,11 +243,19 @@ enum DiscussionFirstPage {
 
 public struct TopicDetailView: View {
     public let tag: String
+    private let onBoundProduct: @MainActor (String, String) -> Bool
 
     @Environment(AppState.self) private var appState
     @State private var topic: TopicItem?
     @State private var defaultDiscussionSort = ReadingSortPreference.load(.discussion)
     @State private var discussionOnly = TopicReadingPreference.load()
+    @State private var revealOtherTabs = false
+    private var usesPureDiscussion: Bool { discussionOnly && !revealOtherTabs }
+    private var hasOtherFallbackTabs: Bool {
+        usesPureDiscussion && TopicReadingDestinationPolicy.canRevealOtherTabs(
+            (topic ?? appState.cachedTopicDetail(tag: tag))?.tabs ?? []
+        )
+    }
     @State private var activeTabID = "lastupdate_desc"
     @State private var scrolledTabID: String? = "lastupdate_desc"
     @State private var sortOptionsByTab: [String: [HomeSection]] = [:]
@@ -180,6 +275,8 @@ public struct TopicDetailView: View {
     @State private var pagerAligner = HorizontalPagerAligner()
     @State private var hasInitialized = false
     @State private var didResolveTopicMetadata = false
+    @State private var initialTopicTabID: String?
+    @State private var confirmedBindingID: String?
 
     private var showCollapsedNavToolbar: Bool {
         topic != nil && headerScroll.isNavCollapsed
@@ -201,25 +298,33 @@ public struct TopicDetailView: View {
         )
     }
 
-    public init(tag: String) { self.tag = tag }
+    public init(tag: String, onBoundProduct: @escaping @MainActor (String, String) -> Bool = { _, _ in false }) {
+        self.tag = tag
+        self.onBoundProduct = onBoundProduct
+    }
 
-    private func resolvedTopicTabs(from tabs: [HomeSection]) -> [HomeSection] {
-        guard !tabs.isEmpty else { return [singleDefaultTopicTab] }
-        guard discussionOnly else { return tabs }
-        if let index = ProductDiscussionTabs.discussionIndex(ids: tabs.map(\.id), titles: tabs.map(\.title)) {
-            return [tabs[index]]
-        }
-        return [singleDefaultTopicTab]
+    private func resolvedTopicTabs(from metadata: TopicItem?) -> [HomeSection] {
+        TopicReadingDestinationPolicy.resolvedTabs(
+            metadata?.tabs ?? [], selected: metadata?.selectedTab ?? "",
+            discussionOnly: usesPureDiscussion, fallback: singleDefaultTopicTab
+        )
     }
 
     private var activeTabs: [HomeSection] {
-        if let apiTabs = (topic ?? appState.cachedTopicDetail(tag: tag))?.tabs, !apiTabs.isEmpty {
-            return resolvedTopicTabs(from: apiTabs)
+        if let metadata = topic ?? appState.cachedTopicDetail(tag: tag), !metadata.tabs.isEmpty {
+            return resolvedTopicTabs(from: metadata)
         }
-        if didResolveTopicMetadata {
-            return [singleDefaultTopicTab]
-        }
+        if didResolveTopicMetadata { return [singleDefaultTopicTab] }
         return []
+    }
+
+    private func redirectIfEmptyBoundTopic(tabID: String, firstPage: Bool, isEmpty: Bool) -> Bool {
+        guard !Task.isCancelled, tabID == activeTabID,
+              let productID = TopicReadingDestinationPolicy.fallbackProductID(
+                confirmedBindingID ?? "", initialPage: firstPage && tabID == initialTopicTabID, isEmpty: isEmpty
+              ) else { return false }
+        let title = topic?.title.isEmpty == false ? topic!.title : TopicItem.cleanTitle(tag)
+        return onBoundProduct(productID, title)
     }
 
     private var selectedTabItem: HomeSection {
@@ -229,7 +334,7 @@ public struct TopicDetailView: View {
     }
 
     private func resolveInitialTab(from resolvedTabs: [HomeSection], topic: TopicItem?) -> HomeSection? {
-        if discussionOnly { return resolvedTabs.first }
+        if usesPureDiscussion { return resolvedTabs.first }
         let saved = appState.pageTabSelections["topic-\(tag)"]
         if let saved, let matchedSaved = resolvedTabs.first(where: { $0.id == saved }) {
             return matchedSaved
@@ -245,7 +350,7 @@ public struct TopicDetailView: View {
         if let dynamic = sortOptionsByTab[tabItem.id], !dynamic.isEmpty {
             return dynamic
         }
-        if discussionOnly || ProductDiscussionTabs.isDiscussion(id: tabItem.id, title: tabItem.title) || tabItem.url.isEmpty {
+        if ProductDiscussionTabs.isDiscussion(id: tabItem.id, title: tabItem.title) || tabItem.url.isEmpty {
             return fallbackSortOptions
         }
         return []
@@ -278,7 +383,7 @@ public struct TopicDetailView: View {
                 } else {
                     let activeTopicIdx = activeTabs.firstIndex(where: { $0.id == activeTabID }) ?? 0
                     ZStack(alignment: .top) {
-                        if discussionOnly {
+                        if usesPureDiscussion {
                             topicFeedScrollPage(for: selectedTabItem)
                         } else {
                             ScrollViewReader { horizontalProxy in
@@ -364,7 +469,7 @@ public struct TopicDetailView: View {
                 }
             }
             .bottomCategoryWheel(
-                isVisible: !discussionOnly,
+                isVisible: !usesPureDiscussion,
                 items: activeTabs,
                 selection: selectedTabItem,
                 titleProvider: \.title,
@@ -455,7 +560,7 @@ public struct TopicDetailView: View {
             }
             .animation(.snappy(duration: 0.24), value: !currentSortOptions.isEmpty)
             .onChange(of: scrolledTabID) { _, newValue in
-                guard !discussionOnly, !pagerAligner.shouldIgnoreScrolledChange(newValue) else { return }
+                guard !usesPureDiscussion, !pagerAligner.shouldIgnoreScrolledChange(newValue) else { return }
                 if let newValue, newValue != activeTabID {
                     activeTabID = newValue
                 }
@@ -478,7 +583,7 @@ public struct TopicDetailView: View {
             .onAppear {
                 if topic == nil, let cached = appState.cachedTopicDetail(tag: tag) {
                     topic = cached
-                    let resolvedTabs = resolvedTopicTabs(from: cached.tabs)
+                    let resolvedTabs = resolvedTopicTabs(from: cached)
                     if let initialTab = resolveInitialTab(from: resolvedTabs, topic: cached) {
                         activeTabID = initialTab.id
                         scrolledTabID = initialTab.id
@@ -487,7 +592,7 @@ public struct TopicDetailView: View {
                     } else {
                         headerScroll.activateInitialTab(activeTabID, replacingPlaceholder: true)
                     }
-                    didResolveTopicMetadata = true
+                    // 等待本次元数据解析完成，再启动对应真实话题栏目。
                 }
             }
             .task(id: tag) {
@@ -499,21 +604,24 @@ public struct TopicDetailView: View {
                     return
                 }
                 var loadedTopic = try? await API.topicDetail(tag: tag)
+                guard !Task.isCancelled else { return }
                 if var fetched = loadedTopic {
                     if !fetched.isFollowed && (topic?.isFollowed == true || appState.isEntityKnownFollowed(kind: "topic", keys: [fetched.id, tag, fetched.title])) {
                         fetched.isFollowed = true
                     }
                     appState.cacheTopicDetail(fetched, forTag: tag)
                     loadedTopic = appState.cachedTopicDetail(tag: tag) ?? fetched
+                    confirmedBindingID = TopicReadingDestinationPolicy.boundProductID(fetched.bindProductID)
                 }
                 hasInitialized = (loadedTopic != nil)
                 let effectiveTopic = loadedTopic ?? topic
-                let resolvedTabs = resolvedTopicTabs(from: effectiveTopic?.tabs ?? [])
+                let resolvedTabs = resolvedTopicTabs(from: effectiveTopic)
                 let initialTab = resolveInitialTab(from: resolvedTabs, topic: effectiveTopic)
                 if let loadedTopic {
                     topic = loadedTopic
                 }
                 if let initialTab {
+                    initialTopicTabID = initialTab.id
                     pagerAligner.expectInitialTab(initialTab.id, firstTabID: resolvedTabs.first?.id)
                     activeTabID = initialTab.id
                     scrolledTabID = initialTab.id
@@ -605,7 +713,7 @@ public struct TopicDetailView: View {
                 .disabled(isTogglingFollow)
             }
 
-            if !discussionOnly && !topic.ratingDimensions.isEmpty {
+            if !usesPureDiscussion && !topic.ratingDimensions.isEmpty {
                 VStack(spacing: 5) {
                     ForEach(topic.ratingDimensions.prefix(4)) { dim in
                         HStack(spacing: 8) {
@@ -675,11 +783,29 @@ public struct TopicDetailView: View {
                                 Task { await reloadFeeds(for: tabItem, force: true) }
                             }
                             .buttonStyle(.borderedProminent)
+                            if hasOtherFallbackTabs {
+                                Button("查看其他栏目") {
+                                    revealOtherTabs = true
+                                    pagerAligner.clear()
+                                }
+                                .buttonStyle(.bordered)
+                            }
                         }
                         .frame(maxWidth: .infinity, minHeight: 200)
                     } else if rows.isEmpty {
-                        ContentUnavailableView("暂无话题动态", systemImage: "number")
-                            .frame(maxWidth: .infinity, minHeight: 200)
+                        ContentUnavailableView {
+                            Label("暂无话题动态", systemImage: "number")
+                        } actions: {
+                            // 如果服务端没有独立讨论，允许仅在当前页解开过滤，避免锁死其他真实栏目。
+                            if hasOtherFallbackTabs {
+                                Button("查看其他栏目") {
+                                    revealOtherTabs = true
+                                    pagerAligner.clear()
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 200)
                     } else {
                         ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
                             HomeRowRenderer(row: row)
@@ -718,9 +844,17 @@ public struct TopicDetailView: View {
                     fetched.isFollowed = true
                 }
                 appState.cacheTopicDetail(fetched, forTag: tag)
+                guard !Task.isCancelled else { return }
+                confirmedBindingID = TopicReadingDestinationPolicy.boundProductID(fetched.bindProductID)
                 topic = appState.cachedTopicDetail(tag: tag) ?? fetched
             }
-            await reloadFeeds(for: tabItem, force: true)
+            guard !Task.isCancelled else { return }
+            let target = activeTabs.first(where: { $0.id == tabItem.id }) ?? selectedTabItem
+            if target.id != activeTabID {
+                activeTabID = target.id
+                scrolledTabID = target.id
+            }
+            await reloadFeeds(for: target, force: true)
         }
     }
 
@@ -779,7 +913,7 @@ public struct TopicDetailView: View {
     }
 
     private func reloadFeeds(for tabItem: HomeSection, force: Bool, manualChoice: HomeSection? = nil) async {
-        guard !discussionOnly || activeTabs.contains(where: { $0.id == tabItem.id }) else { return }
+        guard !usesPureDiscussion || activeTabs.contains(where: { $0.id == tabItem.id }) else { return }
         guard !loadingTabs.contains(tabItem.id), force || !loadedTabs.contains(tabItem.id) else { return }
         touchTopicTab(tabItem.id)
         failedTabs.remove(tabItem.id)
@@ -790,11 +924,12 @@ public struct TopicDetailView: View {
         sortGenerationByTab[tabItem.id, default: 0] &+= 1
         let generation = sortGenerationByTab[tabItem.id, default: 0]
         let chosenSort = manualChoice ?? selectedSortOption(for: tabItem)
+        // 首次处理真实返回的排序菜单与纯讨论开关无关；任意普通话题都可能提供最新排序。
         let applyPreference = manualChoice == nil && !appliedInitialSortTabs.contains(tabItem.id)
-            && (discussionOnly || ProductDiscussionTabs.isDiscussion(id: tabItem.id, title: tabItem.title))
         do {
             let extracted = try await DiscussionFirstPage.load(
-                initial: chosenSort, preference: defaultDiscussionSort, applyPreference: applyPreference
+                initial: chosenSort, preference: defaultDiscussionSort, applyPreference: applyPreference,
+                emptyRecoveryOptions: sortOptions(for: tabItem)
             ) { option in
                 if let option, !option.url.isEmpty {
                     return try await API.linkFeed(link: option.url, page: 1)
@@ -805,6 +940,8 @@ public struct TopicDetailView: View {
             }
             try Task.checkCancellation()
             guard sortGenerationByTab[tabItem.id, default: 0] == generation else { return }
+            // 优先保住话题自己的真实内容。首次请求及排序补偿确实为空时才使用明确绑定的数码页面。
+            if redirectIfEmptyBoundTopic(tabID: tabItem.id, firstPage: applyPreference, isEmpty: extracted.rows.isEmpty) { return }
             appliedInitialSortTabs.insert(tabItem.id)
             if !extracted.options.isEmpty { sortOptionsByTab[tabItem.id] = extracted.options }
             selectedSortIDByTab[tabItem.id] = extracted.selectedID
@@ -823,7 +960,7 @@ public struct TopicDetailView: View {
     }
 
     private func loadMore(for tabItem: HomeSection) async {
-        guard !discussionOnly || activeTabs.contains(where: { $0.id == tabItem.id }) else { return }
+        guard !usesPureDiscussion || activeTabs.contains(where: { $0.id == tabItem.id }) else { return }
         guard hasMoreByTab[tabItem.id] != false,
               !loadingTabs.contains(tabItem.id),
               !loadingMoreTabs.contains(tabItem.id) else { return }
@@ -985,7 +1122,10 @@ public struct ProductDetailView: View {
             ? effectiveTabs.map { ChoiceChip(id: $0.url, title: $0.title) }
             : fallbackTabs
         if discussionOnly {
-            if let index = ProductDiscussionTabs.discussionIndex(ids: base.map(\.id), titles: base.map(\.title)) {
+            let actualIndex = ProductDiscussionTabs.discussionIndex(
+                ids: effectiveTabs.map(\.id), titles: effectiveTabs.map(\.title)
+            )
+            if let index = actualIndex ?? ProductDiscussionTabs.discussionIndex(ids: base.map(\.id), titles: base.map(\.title)) {
                 return [base[index]]
             }
             return [fallbackTabs[0]]
