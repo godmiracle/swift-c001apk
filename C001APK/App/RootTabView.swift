@@ -247,7 +247,7 @@ public struct AppRouteDestinationView: View {
         case let .topic(tag, transitionID):
             TopicDetailView(tag: tag)
                 .c001NativeTopBar()
-                .applyZoomTransition(sourceID: transitionID, in: zoomNamespace)
+                .applyZoomTransition(sourceID: appState.settings.topicDiscussionOnly ? nil : transitionID, in: zoomNamespace)
         case let .product(id, initialTitle, transitionID):
             ProductDetailView(productID: id, initialTitle: initialTitle)
                 .c001NativeTopBar()

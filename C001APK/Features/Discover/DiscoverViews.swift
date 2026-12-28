@@ -15,24 +15,38 @@ enum DiscussionSortDefaults {
         let subtitle: String
     }
 
-    static func preferredIndex(_ options: [Option], preference: ReadingSortPreference = .latest) -> Int? {
-        options.firstIndex {
-            if $0.id == preference.sortID || $0.subtitle == preference.sortID { return true }
+    static func matchingIndex(_ options: [Option], preference: ReadingSortPreference) -> Int? {
+        if let exact = options.firstIndex(where: { $0.id == preference.sortID || $0.subtitle == preference.sortID }) {
+            return exact
+        }
+        let known = Set(ReadingSortPreference.allCases.map(\.sortID))
+        return options.firstIndex {
+            // 有明确的相反排序标识时，不能用模糊名称覆盖。
+            guard !known.contains($0.id), !known.contains($0.subtitle) else { return false }
             switch preference {
-            case .latest: return $0.title == "最新发布"
-            case .original: return ["最新回复", "最近回复"].contains($0.title)
+            case .latest: return ["最新", "最新发布", "发布时间", "按发布时间"].contains($0.title)
+            case .original: return ["默认", "默认排序", "最新回复", "最近回复"].contains($0.title)
             case .popular: return ["热门", "热门讨论", "热度排序"].contains($0.title)
             }
-        } ?? options.indices.first
+        }
+    }
+
+    static func preferredIndex(_ options: [Option], preference: ReadingSortPreference = .latest) -> Int? {
+        matchingIndex(options, preference: preference) ?? options.indices.first
     }
 }
 
 /// 优先保留实际讨论栏目；没有明确讨论栏目时，调用方使用已有通用讨论入口。
 enum ProductDiscussionTabs {
+    static func isDiscussion(id: String, title: String) -> Bool {
+        ["all_product_feeds", "all_topic_feeds"].contains(id)
+            || ["讨论", "话题讨论", "全部讨论", "动态", "全部动态"].contains(title)
+    }
+
     static func discussionIndex(ids: [String], titles: [String]) -> Int? {
         guard ids.count == titles.count else { return nil }
-        return ids.firstIndex(of: "all_product_feeds")
-            ?? titles.firstIndex(where: { ["讨论", "全部讨论", "全部动态"].contains($0) })
+        return ids.firstIndex(where: { ["all_product_feeds", "all_topic_feeds"].contains($0) })
+            ?? titles.indices.first(where: { isDiscussion(id: ids[$0], title: titles[$0]) })
     }
 }
 
@@ -74,6 +88,70 @@ private enum SortBarExtractor {
     }
 }
 
+/// 首次读取后，若真实排序菜单证明服务端选中的是其他项，最多进行一次已有菜单的选择。
+/// 不伪造排序结果，不将响应选中项直接覆盖本机偏好，不重复请求。
+@MainActor
+enum DiscussionFirstPage {
+    struct Result {
+        let rows: [HomeFeedRow]
+        let options: [HomeSection]
+        let selectedID: String?
+    }
+
+    static func load(
+        initial: HomeSection?,
+        preference: ReadingSortPreference,
+        applyPreference: Bool,
+        fetch: (HomeSection?) async throws -> [HomeFeedRow]
+    ) async throws -> Result {
+        let first = SortBarExtractor.extract(from: try await fetch(initial))
+        try Task.checkCancellation()
+        let firstSelection = selectedID(in: first, requested: initial)
+        let fallback = Result(rows: first.filteredRows, options: first.options, selectedID: firstSelection)
+        guard applyPreference, !first.options.isEmpty else { return fallback }
+        let options = first.options.map { DiscussionSortDefaults.Option(id: $0.id, title: $0.title, subtitle: $0.subtitle) }
+        guard let preferred = DiscussionSortDefaults.matchingIndex(options, preference: preference) else { return fallback }
+        let desired = first.options[preferred]
+        if firstSelection == desired.id { return fallback }
+        // 真实选项与初始请求不一致时沿用已有菜单读取路径。只尝试一次。
+        do {
+            let second = SortBarExtractor.extract(from: try await fetch(desired))
+            try Task.checkCancellation()
+            let confirmedOptions = second.options.isEmpty ? first.options : second.options
+            let selected = selectedID(in: second, requested: desired)
+            return Result(rows: second.filteredRows, options: confirmedOptions, selectedID: selected)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // 仍保留已成功的第一屏与它真实对应的排序，不冒称切换成功。
+            return fallback
+        }
+    }
+
+    private static func selectedID(in page: SortBarExtractor.Result, requested: HomeSection?) -> String? {
+        let title = page.selectedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty {
+            if let confirmed = page.options.first(where: { $0.title.trimmingCharacters(in: .whitespacesAndNewlines) == title }) {
+                return confirmed.id
+            }
+            // 有时结果标题是「默认」，菜单显示「默认排序」。仅使用真实菜单中可匹配的项。
+            let probe = DiscussionSortDefaults.Option(id: "", title: title, subtitle: "")
+            let options = page.options.map { DiscussionSortDefaults.Option(id: $0.id, title: $0.title, subtitle: $0.subtitle) }
+            for preference in ReadingSortPreference.allCases where DiscussionSortDefaults.matchingIndex([probe], preference: preference) != nil {
+                if let index = DiscussionSortDefaults.matchingIndex(options, preference: preference) {
+                    return page.options[index].id
+                }
+            }
+        }
+        if page.options.isEmpty { return requested?.id }
+        if let requested, let matched = page.options.first(where: {
+            $0.id == requested.id || (!$0.url.isEmpty && $0.url == requested.url)
+        }) { return matched.id }
+        // 有实际菜单而无明确确认时，只有首项可作为保守回退。
+        return page.options.first?.id
+    }
+}
+
 // MARK: - Topic Detail
 
 public struct TopicDetailView: View {
@@ -82,10 +160,13 @@ public struct TopicDetailView: View {
     @Environment(AppState.self) private var appState
     @State private var topic: TopicItem?
     @State private var defaultDiscussionSort = ReadingSortPreference.load(.discussion)
+    @State private var discussionOnly = TopicReadingPreference.load()
     @State private var activeTabID = "lastupdate_desc"
     @State private var scrolledTabID: String? = "lastupdate_desc"
     @State private var sortOptionsByTab: [String: [HomeSection]] = [:]
     @State private var selectedSortIDByTab: [String: String] = [:]
+    @State private var appliedInitialSortTabs: Set<String> = []
+    @State private var sortGenerationByTab: [String: UInt64] = [:]
     @State private var rowsByTab: [String: [HomeFeedRow]] = [:]
     @State private var recentTopicTabOrder: [String] = []
     @State private var loadedTabs: Set<String> = []
@@ -122,9 +203,18 @@ public struct TopicDetailView: View {
 
     public init(tag: String) { self.tag = tag }
 
+    private func resolvedTopicTabs(from tabs: [HomeSection]) -> [HomeSection] {
+        guard !tabs.isEmpty else { return [singleDefaultTopicTab] }
+        guard discussionOnly else { return tabs }
+        if let index = ProductDiscussionTabs.discussionIndex(ids: tabs.map(\.id), titles: tabs.map(\.title)) {
+            return [tabs[index]]
+        }
+        return [singleDefaultTopicTab]
+    }
+
     private var activeTabs: [HomeSection] {
         if let apiTabs = (topic ?? appState.cachedTopicDetail(tag: tag))?.tabs, !apiTabs.isEmpty {
-            return apiTabs
+            return resolvedTopicTabs(from: apiTabs)
         }
         if didResolveTopicMetadata {
             return [singleDefaultTopicTab]
@@ -139,6 +229,7 @@ public struct TopicDetailView: View {
     }
 
     private func resolveInitialTab(from resolvedTabs: [HomeSection], topic: TopicItem?) -> HomeSection? {
+        if discussionOnly { return resolvedTabs.first }
         let saved = appState.pageTabSelections["topic-\(tag)"]
         if let saved, let matchedSaved = resolvedTabs.first(where: { $0.id == saved }) {
             return matchedSaved
@@ -154,7 +245,7 @@ public struct TopicDetailView: View {
         if let dynamic = sortOptionsByTab[tabItem.id], !dynamic.isEmpty {
             return dynamic
         }
-        if tabItem.id == singleDefaultTopicTab.id || tabItem.title == "讨论" || tabItem.url.isEmpty {
+        if discussionOnly || ProductDiscussionTabs.isDiscussion(id: tabItem.id, title: tabItem.title) || tabItem.url.isEmpty {
             return fallbackSortOptions
         }
         return []
@@ -187,46 +278,50 @@ public struct TopicDetailView: View {
                 } else {
                     let activeTopicIdx = activeTabs.firstIndex(where: { $0.id == activeTabID }) ?? 0
                     ZStack(alignment: .top) {
-                        ScrollViewReader { horizontalProxy in
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 0) {
-                                    ForEach(Array(activeTabs.enumerated()), id: \.element.id) { idx, tabItem in
-                                        Group {
-                                            if headerScroll.isTabMounted(tabItem.id, index: idx, activeIndex: activeTopicIdx) {
-                                                topicFeedScrollPage(for: tabItem)
-                                            } else {
-                                                Color.clear
+                        if discussionOnly {
+                            topicFeedScrollPage(for: selectedTabItem)
+                        } else {
+                            ScrollViewReader { horizontalProxy in
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 0) {
+                                        ForEach(Array(activeTabs.enumerated()), id: \.element.id) { idx, tabItem in
+                                            Group {
+                                                if headerScroll.isTabMounted(tabItem.id, index: idx, activeIndex: activeTopicIdx) {
+                                                    topicFeedScrollPage(for: tabItem)
+                                                } else {
+                                                    Color.clear
+                                                }
                                             }
+                                            .containerRelativeFrame(.horizontal)
+                                            .frame(maxHeight: .infinity)
+                                            .id(tabItem.id)
                                         }
-                                        .containerRelativeFrame(.horizontal)
-                                        .frame(maxHeight: .infinity)
-                                        .id(tabItem.id)
+                                    }
+                                    .scrollTargetLayout()
+                                }
+                                .scrollTargetBehavior(.paging)
+                                .scrollPosition(id: $scrolledTabID)
+                                .scrollClipDisabled()
+                                .onAppear {
+                                    var tx = Transaction(animation: nil)
+                                    tx.disablesAnimations = true
+                                    withTransaction(tx) {
+                                        horizontalProxy.scrollTo(activeTabID, anchor: .leading)
                                     }
                                 }
-                                .scrollTargetLayout()
-                            }
-                            .scrollTargetBehavior(.paging)
-                            .scrollPosition(id: $scrolledTabID)
-                            .scrollClipDisabled()
-                            .onAppear {
-                                var tx = Transaction(animation: nil)
-                                tx.disablesAnimations = true
-                                withTransaction(tx) {
-                                    horizontalProxy.scrollTo(activeTabID, anchor: .leading)
+                                .onScrollGeometryChange(for: HorizontalPagerGeometry.self) { geo in
+                                    HorizontalPagerGeometry(
+                                        containerWidth: geo.containerSize.width,
+                                        contentWidth: geo.contentSize.width,
+                                        offsetX: geo.contentOffset.x + geo.contentInsets.leading
+                                    )
+                                } action: { _, pagerGeo in
+                                    pagerAligner.syncIfNeeded(
+                                        geometry: pagerGeo,
+                                        tabIDs: activeTabs.map(\.id),
+                                        proxy: horizontalProxy
+                                    ) { scrolledTabID = $0 }
                                 }
-                            }
-                            .onScrollGeometryChange(for: HorizontalPagerGeometry.self) { geo in
-                                HorizontalPagerGeometry(
-                                    containerWidth: geo.containerSize.width,
-                                    contentWidth: geo.contentSize.width,
-                                    offsetX: geo.contentOffset.x + geo.contentInsets.leading
-                                )
-                            } action: { _, pagerGeo in
-                                pagerAligner.syncIfNeeded(
-                                    geometry: pagerGeo,
-                                    tabIDs: activeTabs.map(\.id),
-                                    proxy: horizontalProxy
-                                ) { scrolledTabID = $0 }
                             }
                         }
 
@@ -269,6 +364,7 @@ public struct TopicDetailView: View {
                 }
             }
             .bottomCategoryWheel(
+                isVisible: !discussionOnly,
                 items: activeTabs,
                 selection: selectedTabItem,
                 titleProvider: \.title,
@@ -339,8 +435,7 @@ public struct TopicDetailView: View {
                         Menu {
                             ForEach(options) { opt in
                                 Button {
-                                    selectedSortIDByTab[tab.id] = opt.id
-                                    Task { await reloadFeeds(for: tab, force: true) }
+                                    Task { await reloadFeeds(for: tab, force: true, manualChoice: opt) }
                                 } label: {
                                     HStack {
                                         Text(opt.title)
@@ -354,18 +449,20 @@ public struct TopicDetailView: View {
                             Label("排序方式", systemImage: "arrow.up.arrow.down")
                         }
                         .accessibilityLabel("排序方式")
+                        .disabled(loadingTabs.contains(tab.id))
                     }
                 }
             }
             .animation(.snappy(duration: 0.24), value: !currentSortOptions.isEmpty)
             .onChange(of: scrolledTabID) { _, newValue in
-                guard !pagerAligner.shouldIgnoreScrolledChange(newValue) else { return }
+                guard !discussionOnly, !pagerAligner.shouldIgnoreScrolledChange(newValue) else { return }
                 if let newValue, newValue != activeTabID {
                     activeTabID = newValue
                 }
             }
             .onChange(of: activeTabID) { _, newValue in
-                appState.pageTabSelections["topic-\(tag)"] = newValue
+                guard activeTabs.contains(where: { $0.id == newValue }) else { return }
+                if !discussionOnly { appState.pageTabSelections["topic-\(tag)"] = newValue }
                 headerScroll.switchToTab(newValue)
                 failedTabs.remove(newValue)
                 if scrolledTabID != newValue, pagerAligner.pendingTabID == nil {
@@ -381,7 +478,7 @@ public struct TopicDetailView: View {
             .onAppear {
                 if topic == nil, let cached = appState.cachedTopicDetail(tag: tag) {
                     topic = cached
-                    let resolvedTabs = cached.tabs.isEmpty ? [singleDefaultTopicTab] : cached.tabs
+                    let resolvedTabs = resolvedTopicTabs(from: cached.tabs)
                     if let initialTab = resolveInitialTab(from: resolvedTabs, topic: cached) {
                         activeTabID = initialTab.id
                         scrolledTabID = initialTab.id
@@ -411,7 +508,7 @@ public struct TopicDetailView: View {
                 }
                 hasInitialized = (loadedTopic != nil)
                 let effectiveTopic = loadedTopic ?? topic
-                let resolvedTabs = (effectiveTopic?.tabs.isEmpty == false) ? effectiveTopic!.tabs : [singleDefaultTopicTab]
+                let resolvedTabs = resolvedTopicTabs(from: effectiveTopic?.tabs ?? [])
                 let initialTab = resolveInitialTab(from: resolvedTabs, topic: effectiveTopic)
                 if let loadedTopic {
                     topic = loadedTopic
@@ -508,7 +605,7 @@ public struct TopicDetailView: View {
                 .disabled(isTogglingFollow)
             }
 
-            if !topic.ratingDimensions.isEmpty {
+            if !discussionOnly && !topic.ratingDimensions.isEmpty {
                 VStack(spacing: 5) {
                     ForEach(topic.ratingDimensions.prefix(4)) { dim in
                         HStack(spacing: 8) {
@@ -672,6 +769,7 @@ public struct TopicDetailView: View {
         while recentTopicTabOrder.count > 8 {
             let evicted = recentTopicTabOrder.removeFirst()
             guard evicted != id, evicted != activeTabID else { continue }
+            sortGenerationByTab[evicted, default: 0] &+= 1
             rowsByTab.removeValue(forKey: evicted)
             loadedTabs.remove(evicted)
             pageByTab.removeValue(forKey: evicted)
@@ -680,46 +778,42 @@ public struct TopicDetailView: View {
         }
     }
 
-    private func reloadFeeds(for tabItem: HomeSection, force: Bool) async {
+    private func reloadFeeds(for tabItem: HomeSection, force: Bool, manualChoice: HomeSection? = nil) async {
+        guard !discussionOnly || activeTabs.contains(where: { $0.id == tabItem.id }) else { return }
+        guard !loadingTabs.contains(tabItem.id), force || !loadedTabs.contains(tabItem.id) else { return }
         touchTopicTab(tabItem.id)
-        if !force && (loadedTabs.contains(tabItem.id) || loadingTabs.contains(tabItem.id)) { return }
         failedTabs.remove(tabItem.id)
         loadingTabs.insert(tabItem.id)
         defer {
             loadingTabs.remove(tabItem.id)
         }
-        pageByTab[tabItem.id] = 1
-        hasMoreByTab[tabItem.id] = true
-        let activeTag = topic?.title.isEmpty == false ? topic!.title : tag
-        let chosenSort = selectedSortOption(for: tabItem)
+        sortGenerationByTab[tabItem.id, default: 0] &+= 1
+        let generation = sortGenerationByTab[tabItem.id, default: 0]
+        let chosenSort = manualChoice ?? selectedSortOption(for: tabItem)
+        let applyPreference = manualChoice == nil && !appliedInitialSortTabs.contains(tabItem.id)
+            && (discussionOnly || ProductDiscussionTabs.isDiscussion(id: tabItem.id, title: tabItem.title))
         do {
-            let fetched: [HomeFeedRow]
-            if let chosenSort, !chosenSort.url.isEmpty {
-                fetched = try await API.linkFeed(link: chosenSort.url, page: 1)
-            } else {
-                let listType = chosenSort?.id ?? DiscussionSortDefaults.latestPostID
-                fetched = try await API.topicTabFeeds(
-                    tag: activeTag,
-                    topicID: topic?.id,
-                    tab: tabItem,
-                    listType: listType,
-                    page: 1
-                )
-            }
-            let extracted = SortBarExtractor.extract(from: fetched)
-            if !extracted.options.isEmpty {
-                sortOptionsByTab[tabItem.id] = extracted.options
-                if selectedSortIDByTab[tabItem.id] == nil,
-                   !extracted.selectedTitle.isEmpty,
-                   let matched = extracted.options.first(where: { $0.title == extracted.selectedTitle }) {
-                    selectedSortIDByTab[tabItem.id] = matched.id
+            let extracted = try await DiscussionFirstPage.load(
+                initial: chosenSort, preference: defaultDiscussionSort, applyPreference: applyPreference
+            ) { option in
+                if let option, !option.url.isEmpty {
+                    return try await API.linkFeed(link: option.url, page: 1)
                 }
+                let activeTag = topic?.title.isEmpty == false ? topic!.title : tag
+                return try await API.topicTabFeeds(tag: activeTag, topicID: topic?.id, tab: tabItem,
+                    listType: option?.id ?? DiscussionSortDefaults.latestPostID, page: 1)
             }
+            try Task.checkCancellation()
+            guard sortGenerationByTab[tabItem.id, default: 0] == generation else { return }
+            appliedInitialSortTabs.insert(tabItem.id)
+            if !extracted.options.isEmpty { sortOptionsByTab[tabItem.id] = extracted.options }
+            selectedSortIDByTab[tabItem.id] = extracted.selectedID
+            pageByTab[tabItem.id] = 1
             withAnimation(.smooth(duration: 0.24)) {
-                rowsByTab[tabItem.id] = extracted.filteredRows
+                rowsByTab[tabItem.id] = extracted.rows
                 loadedTabs.insert(tabItem.id)
             }
-            hasMoreByTab[tabItem.id] = !extracted.filteredRows.isEmpty
+            hasMoreByTab[tabItem.id] = !extracted.rows.isEmpty
         } catch {
             if !(error is CancellationError) {
                 failedTabs.insert(tabItem.id)
@@ -729,11 +823,13 @@ public struct TopicDetailView: View {
     }
 
     private func loadMore(for tabItem: HomeSection) async {
+        guard !discussionOnly || activeTabs.contains(where: { $0.id == tabItem.id }) else { return }
         guard hasMoreByTab[tabItem.id] != false,
               !loadingTabs.contains(tabItem.id),
               !loadingMoreTabs.contains(tabItem.id) else { return }
         loadingMoreTabs.insert(tabItem.id)
         defer { loadingMoreTabs.remove(tabItem.id) }
+        let generation = sortGenerationByTab[tabItem.id, default: 0]
         let next = (pageByTab[tabItem.id] ?? 1) + 1
         let activeTag = topic?.title.isEmpty == false ? topic!.title : tag
         let chosenSort = selectedSortOption(for: tabItem)
@@ -750,6 +846,7 @@ public struct TopicDetailView: View {
                 page: next
             )
         }
+        guard sortGenerationByTab[tabItem.id, default: 0] == generation, !Task.isCancelled else { return }
         if let fetched {
             let cleaned = SortBarExtractor.extract(from: fetched).filteredRows
             let current = rowsByTab[tabItem.id] ?? []
@@ -829,6 +926,8 @@ public struct ProductDetailView: View {
     @State private var scrolledTabID: String? = "all_product_feeds"
     @State private var sortOptionsByTab: [String: [HomeSection]] = [:]
     @State private var selectedSortIDByTab: [String: String] = [:]
+    @State private var appliedInitialSortTabs: Set<String> = []
+    @State private var sortGenerationByTab: [String: UInt64] = [:]
     @State private var rowsByTab: [String: [HomeFeedRow]] = [:]
     @State private var recentProductTabOrder: [String] = []
     @State private var loadedTabs: Set<String> = []
@@ -926,7 +1025,7 @@ public struct ProductDetailView: View {
         if let dynamic = sortOptionsByTab[chip.id], !dynamic.isEmpty {
             return dynamic
         }
-        if discussionOnly || chip.title == "讨论" || chip.id == "all_product_feeds" || apiTabs.isEmpty {
+        if discussionOnly || ProductDiscussionTabs.isDiscussion(id: chip.id, title: chip.title) || apiTabs.isEmpty {
             return fallbackSortOptions
         }
         return []
@@ -1145,8 +1244,7 @@ public struct ProductDetailView: View {
                         Menu {
                             ForEach(options) { opt in
                                 Button {
-                                    selectedSortIDByTab[chip.id] = opt.id
-                                    Task { await reloadFeeds(for: chip.id, force: true) }
+                                    Task { await reloadFeeds(for: chip.id, force: true, manualChoice: opt) }
                                 } label: {
                                     HStack {
                                         Text(opt.title)
@@ -1160,6 +1258,7 @@ public struct ProductDetailView: View {
                             Label("排序方式", systemImage: "arrow.up.arrow.down")
                         }
                         .accessibilityLabel("排序方式")
+                        .disabled(loadingTabs.contains(chip.id))
                     }
                 }
             }
@@ -1627,6 +1726,7 @@ public struct ProductDetailView: View {
         while recentProductTabOrder.count > 8 {
             let evicted = recentProductTabOrder.removeFirst()
             guard evicted != id, evicted != activeTabID, evicted != "__specs__" else { continue }
+            sortGenerationByTab[evicted, default: 0] &+= 1
             rowsByTab.removeValue(forKey: evicted)
             loadedTabs.remove(evicted)
             pageByTab.removeValue(forKey: evicted)
@@ -1635,10 +1735,10 @@ public struct ProductDetailView: View {
         }
     }
 
-    private func reloadFeeds(for tabID: String, force: Bool) async {
+    private func reloadFeeds(for tabID: String, force: Bool, manualChoice: HomeSection? = nil) async {
         guard !discussionOnly || activeChips.contains(where: { $0.id == tabID }) else { return }
+        guard !loadingTabs.contains(tabID), force || !loadedTabs.contains(tabID) else { return }
         touchProductTab(tabID)
-        if !force && (loadedTabs.contains(tabID) || loadingTabs.contains(tabID)) { return }
         let chipTitle = activeChips.first(where: { $0.id == tabID })?.title ?? ""
         if isConfigTab(id: tabID, title: chipTitle) {
             isLoadingSpecs = true
@@ -1674,38 +1774,33 @@ public struct ProductDetailView: View {
         defer {
             loadingTabs.remove(tabID)
         }
-        pageByTab[tabID] = 1
-        hasMoreByTab[tabID] = true
-        let chosenSort = selectedSortOption(for: tabID)
+        sortGenerationByTab[tabID, default: 0] &+= 1
+        let generation = sortGenerationByTab[tabID, default: 0]
+        let chosenSort = manualChoice ?? selectedSortOption(for: tabID)
         let tabURL: String? = (apiTabs.isEmpty || tabID == "all_product_feeds") ? nil : tabID
-        let sort = chosenSort?.id ?? DiscussionSortDefaults.latestPostID
+        let applyPreference = manualChoice == nil && !appliedInitialSortTabs.contains(tabID)
+            && (discussionOnly || ProductDiscussionTabs.isDiscussion(id: tabID, title: chipTitle))
         do {
-            let fetched: [HomeFeedRow]
-            if let chosenSort, !chosenSort.url.isEmpty {
-                fetched = try await API.linkFeed(link: chosenSort.url, page: 1)
-            } else {
-                fetched = try await API.productFeeds(
-                    productID: productID,
-                    title: product?.title ?? "",
-                    tabURL: tabURL,
-                    listType: sort,
-                    page: 1
-                )
-            }
-            let extracted = SortBarExtractor.extract(from: fetched)
-            if !extracted.options.isEmpty {
-                sortOptionsByTab[tabID] = extracted.options
-                if selectedSortIDByTab[tabID] == nil,
-                   !extracted.selectedTitle.isEmpty,
-                   let matched = extracted.options.first(where: { $0.title == extracted.selectedTitle }) {
-                    selectedSortIDByTab[tabID] = matched.id
+            let extracted = try await DiscussionFirstPage.load(
+                initial: chosenSort, preference: defaultDiscussionSort, applyPreference: applyPreference
+            ) { option in
+                if let option, !option.url.isEmpty {
+                    return try await API.linkFeed(link: option.url, page: 1)
                 }
+                return try await API.productFeeds(productID: productID, title: product?.title ?? "",
+                    tabURL: tabURL, listType: option?.id ?? DiscussionSortDefaults.latestPostID, page: 1)
             }
+            try Task.checkCancellation()
+            guard sortGenerationByTab[tabID, default: 0] == generation else { return }
+            appliedInitialSortTabs.insert(tabID)
+            if !extracted.options.isEmpty { sortOptionsByTab[tabID] = extracted.options }
+            selectedSortIDByTab[tabID] = extracted.selectedID
+            pageByTab[tabID] = 1
             withAnimation(.smooth(duration: 0.24)) {
-                rowsByTab[tabID] = extracted.filteredRows
+                rowsByTab[tabID] = extracted.rows
                 loadedTabs.insert(tabID)
             }
-            hasMoreByTab[tabID] = !extracted.filteredRows.isEmpty
+            hasMoreByTab[tabID] = !extracted.rows.isEmpty
         } catch {
             if !(error is CancellationError) {
                 failedTabs.insert(tabID)
@@ -1723,6 +1818,7 @@ public struct ProductDetailView: View {
               !loadingMoreTabs.contains(tabID) else { return }
         loadingMoreTabs.insert(tabID)
         defer { loadingMoreTabs.remove(tabID) }
+        let generation = sortGenerationByTab[tabID, default: 0]
         let next = (pageByTab[tabID] ?? 1) + 1
         let chosenSort = selectedSortOption(for: tabID)
         let tabURL: String? = (apiTabs.isEmpty || tabID == "all_product_feeds") ? nil : tabID
@@ -1739,6 +1835,7 @@ public struct ProductDetailView: View {
                 page: next
             )
         }
+        guard sortGenerationByTab[tabID, default: 0] == generation, !Task.isCancelled else { return }
         if let fetched {
             let cleaned = SortBarExtractor.extract(from: fetched).filteredRows
             let current = rowsByTab[tabID] ?? []
