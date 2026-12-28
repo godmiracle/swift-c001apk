@@ -202,6 +202,8 @@ public struct SettingsView: View {
             }
 
             Section("存储与更新") {
+                LabeledContent("当前安装版本", value: InstalledAppVersion.current.label)
+                    .textSelection(.enabled)
                 Toggle("启动时自动检查版本更新", isOn: $settings.autoCheckUpdate)
 
                 Button {
@@ -305,6 +307,10 @@ public struct SettingsView: View {
     }
 
     private func checkUpdates() async {
+        guard InstalledAppVersion.current.isKnown else {
+            appState.showToast("无法读取当前安装版本")
+            return
+        }
         isCheckingUpdate = true
         defer { isCheckingUpdate = false }
         do {
@@ -316,7 +322,7 @@ public struct SettingsView: View {
                     appState.showToast("当前已经是最新版本（\(release.tagName)）")
                 }
             } else {
-                appState.showToast("未获取到新版本信息")
+                appState.showToast("酷览暂无正式发布版本")
             }
         } catch {
             appState.showToast("检查更新失败：\(error.localizedDescription)")

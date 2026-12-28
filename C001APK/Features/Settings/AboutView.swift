@@ -1,13 +1,57 @@
+import Foundation
 import SwiftUI
 
+// MARK: - Installed version
+/// 读取实际安装包，而不是显示写死的开发版本；不把未知字段当作有效版本。
+struct InstalledAppVersion: Equatable, Sendable {
+    let version: String?
+    let build: String?
+
+    init(info: [String: Any]) {
+        let rawVersion = info["CFBundleShortVersionString"] as? String
+        version = rawVersion.flatMap { Self.components($0) == nil ? nil : $0 }
+        let rawBuild = info["CFBundleVersion"] as? String
+        build = rawBuild.flatMap { value in
+            guard !value.isEmpty, value.utf8.allSatisfy({ (48...57).contains($0) }),
+                  let number = Int(value), number > 0 else { return nil }
+            return value
+        }
+    }
+
+    static var current: Self { Self(info: Bundle.main.infoDictionary ?? [:]) }
+
+    var label: String { "\(version ?? "未知") (\(build ?? "未知"))" }
+    var isKnown: Bool { version != nil && build != nil }
+
+    private static func components(_ value: String) -> [Int]? {
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return nil }
+        var result: [Int] = []
+        for part in parts {
+            guard !part.isEmpty, part.utf8.allSatisfy({ (48...57).contains($0) }),
+                  let number = Int(part) else { return nil }
+            result.append(number)
+        }
+        return result
+    }
+
+    static func releaseVersion(_ tag: String) -> [Int]? {
+        var value = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.first == "v" || value.first == "V" { value.removeFirst() }
+        return components(value)
+    }
+
+    func isOlder(than tag: String) -> Bool {
+        guard isKnown, let version,
+              let local = Self.components(version),
+              let remote = Self.releaseVersion(tag) else { return false }
+        return local.lexicographicallyPrecedes(remote)
+    }
+}
+
+// MARK: - About view
 public struct AboutView: View {
     public init() {}
-
-    private var appVersion: String {
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
-        return "\(ver) (\(build))"
-    }
 
     public var body: some View {
         List {
@@ -16,9 +60,9 @@ public struct AboutView: View {
                     Image(systemName: "square.grid.2x2.fill")
                         .font(.system(size: 52))
                         .foregroundStyle(Color.accentColor)
-                    Text("c001apk for iOS")
+                    Text("酷览 CoolLens")
                         .font(.title2.weight(.bold))
-                    Text("版本 \(appVersion) · iOS 27 原生 SwiftUI")
+                    Text("版本 \(InstalledAppVersion.current.label) · 原生 SwiftUI")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -26,8 +70,15 @@ public struct AboutView: View {
                 .padding(.vertical, 12)
             }
 
+            Section("当前安装版本") {
+                LabeledContent("版本与构建号", value: InstalledAppVersion.current.label)
+                    .textSelection(.enabled)
+                Link("酷览项目仓库", destination: URL(string: "https://github.com/godmiracle/swift-c001apk")!)
+            }
+
             Section("作者与交流") {
-                LabeledContent("作者", value: "AsrielXuwu")
+                LabeledContent("分支维护", value: "godmiracle")
+                LabeledContent("原作者", value: "AsrielXuwu")
                 Link(destination: URL(string: "mailto:asrielxuwu@outlook.com")!) {
                     LabeledContent("邮箱", value: "asrielxuwu@outlook.com")
                 }
@@ -45,7 +96,7 @@ public struct AboutView: View {
             }
 
             Section {
-                Text("本应用为非官方开源酷安第三方客户端，基于 GNU AGPL v3 协议理念移植，与酷安官方无隶属关系。")
+                Text("本应用为非官方开源酷安第三方客户端，遵循 GNU AGPL v3 许可，与酷安官方无隶属关系。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

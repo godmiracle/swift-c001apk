@@ -9,21 +9,11 @@ public struct AppReleaseInfo: Sendable, Equatable {
 }
 
 public enum UpdateChecker: Sendable {
-    public static let releasesAPIString = "https://api.github.com/repos/AsrielXuwu/swift-c001apk/releases/latest"
-    public static let ghProxyPrefix = "https://gh-proxy.org/"
+    // 酷览独立版本号只与酷览仓库比较，不将上游 S001 的版本当作更新。
+    public static let releasesAPIString = "https://api.github.com/repos/godmiracle/swift-c001apk/releases/latest"
 
     public static func fetchLatestRelease() async throws -> AppReleaseInfo? {
-        let directURL = URL(string: releasesAPIString)!
-        do {
-            if let direct = try await fetchRelease(from: directURL) {
-                return direct
-            }
-        } catch {
-            // Fall back to gh-proxy.org when direct GitHub API fails
-        }
-
-        let proxyURL = URL(string: ghProxyPrefix + releasesAPIString)!
-        return try await fetchRelease(from: proxyURL)
+        try await fetchRelease(from: URL(string: releasesAPIString)!)
     }
 
     private static func fetchRelease(from url: URL) async throws -> AppReleaseInfo? {
@@ -31,11 +21,14 @@ public enum UpdateChecker: Sendable {
         request.timeoutInterval = 12
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+        guard let http = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)
         }
+        if http.statusCode == 404 { return nil } // 尚无正式 Release。
+        guard http.statusCode == 200 else { throw URLError(.badServerResponse) }
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let tag = object["tag_name"] as? String,
+              InstalledAppVersion.releaseVersion(tag) != nil,
               let urlString = object["html_url"] as? String,
               let htmlURL = URL(string: urlString) else {
             return nil
@@ -64,23 +57,6 @@ public enum UpdateChecker: Sendable {
     }
 
     public static func isNewerThanCurrent(_ remoteTag: String) -> Bool {
-        let current = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0"
-        let parse: (String) -> [Int] = { raw in
-            let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
-            return cleaned.split(separator: ".").map { part in
-                let digits = part.prefix { $0.isNumber }
-                return Int(digits) ?? 0
-            }
-        }
-        let r = parse(remoteTag)
-        let l = parse(current)
-        let count = max(r.count, l.count)
-        for i in 0..<count {
-            let rv = i < r.count ? r[i] : 0
-            let lv = i < l.count ? l[i] : 0
-            if rv != lv { return rv > lv }
-        }
-        return false
+        InstalledAppVersion.current.isOlder(than: remoteTag)
     }
 }
