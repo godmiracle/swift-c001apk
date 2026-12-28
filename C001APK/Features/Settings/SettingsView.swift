@@ -100,6 +100,24 @@ public struct SettingsView: View {
                 Toggle("自动折叠酷币表情评论", isOn: $settings.foldCoinReplies)
             }
 
+            Section {
+                Picker("帖子回复默认排序", selection: $settings.defaultReplySort) {
+                    ForEach(ReadingSortPreference.allCases) { preference in
+                        Text(preference.replyLabel).tag(preference)
+                    }
+                }
+                Picker("讨论默认排序", selection: $settings.defaultDiscussionSort) {
+                    ForEach(ReadingSortPreference.allCases) { preference in
+                        Text(preference.discussionLabel).tag(preference)
+                    }
+                }
+                Toggle("数码页仅显示讨论", isOn: $settings.productDiscussionOnly)
+            } header: {
+                Text("阅读偏好")
+            } footer: {
+                Text("讨论排序适用于话题、数码和应用详情。重新进入页面时生效，页面内手动排序不改变默认设置。开启数码纯讨论后，隐藏参数、到手价、点评等分类并使用原生返回手势。")
+            }
+
             Section("搜索页") {
                 Toggle("加载并显示热门搜索", isOn: $settings.showSearchHotWords)
                 Toggle("加载并显示酷安热榜", isOn: $settings.showSearchHotRanking)

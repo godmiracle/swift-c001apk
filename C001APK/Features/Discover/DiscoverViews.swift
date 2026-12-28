@@ -5,7 +5,7 @@ import WebKit
 
 // MARK: - Discussion sort policy
 
-/// 阅读页默认最新发布；不得把最新回复误当成最新发布。
+/// 仅选择页面真实提供的排序；未知排序保留原有首项。
 enum DiscussionSortDefaults {
     static let latestPostID = "dateline_desc"
 
@@ -15,10 +15,24 @@ enum DiscussionSortDefaults {
         let subtitle: String
     }
 
-    static func preferredIndex(_ options: [Option]) -> Int? {
+    static func preferredIndex(_ options: [Option], preference: ReadingSortPreference = .latest) -> Int? {
         options.firstIndex {
-            $0.id == latestPostID || $0.subtitle == latestPostID || $0.title == "最新发布"
+            if $0.id == preference.sortID || $0.subtitle == preference.sortID { return true }
+            switch preference {
+            case .latest: return $0.title == "最新发布"
+            case .original: return ["最新回复", "最近回复"].contains($0.title)
+            case .popular: return ["热门", "热门讨论", "热度排序"].contains($0.title)
+            }
         } ?? options.indices.first
+    }
+}
+
+/// 优先保留实际讨论栏目；没有明确讨论栏目时，调用方使用已有通用讨论入口。
+enum ProductDiscussionTabs {
+    static func discussionIndex(ids: [String], titles: [String]) -> Int? {
+        guard ids.count == titles.count else { return nil }
+        return ids.firstIndex(of: "all_product_feeds")
+            ?? titles.firstIndex(where: { ["讨论", "全部讨论", "全部动态"].contains($0) })
     }
 }
 
@@ -67,6 +81,7 @@ public struct TopicDetailView: View {
 
     @Environment(AppState.self) private var appState
     @State private var topic: TopicItem?
+    @State private var defaultDiscussionSort = ReadingSortPreference.load(.discussion)
     @State private var activeTabID = "lastupdate_desc"
     @State private var scrolledTabID: String? = "lastupdate_desc"
     @State private var sortOptionsByTab: [String: [HomeSection]] = [:]
@@ -95,13 +110,15 @@ public struct TopicDetailView: View {
         HomeSection(id: "popular", title: "热门", subtitle: "popular", url: "", style: "")
     ]
 
-    private let singleDefaultTopicTab = HomeSection(
-        id: "all_topic_feeds",
-        title: "讨论",
-        subtitle: DiscussionSortDefaults.latestPostID,
-        url: "",
-        style: ""
-    )
+    private var singleDefaultTopicTab: HomeSection {
+        HomeSection(
+            id: "all_topic_feeds",
+            title: "讨论",
+            subtitle: defaultDiscussionSort.sortID,
+            url: "",
+            style: ""
+        )
+    }
 
     public init(tag: String) { self.tag = tag }
 
@@ -157,7 +174,7 @@ public struct TopicDetailView: View {
         let sortOptions: [DiscussionSortDefaults.Option] = options.map { option in
             DiscussionSortDefaults.Option(id: option.id, title: option.title, subtitle: option.subtitle)
         }
-        guard let index = DiscussionSortDefaults.preferredIndex(sortOptions) else { return nil }
+        guard let index = DiscussionSortDefaults.preferredIndex(sortOptions, preference: defaultDiscussionSort) else { return nil }
         return options[index]
     }
 
@@ -805,6 +822,8 @@ public struct ProductDetailView: View {
 
     @Environment(AppState.self) private var appState
     @State private var product: ProductItem?
+    @State private var defaultDiscussionSort = ReadingSortPreference.load(.discussion)
+    @State private var discussionOnly = ProductReadingPreference.load()
     @State private var apiTabs: [HomeSection] = []
     @State private var activeTabID = "all_product_feeds"
     @State private var scrolledTabID: String? = "all_product_feeds"
@@ -865,6 +884,12 @@ public struct ProductDetailView: View {
         var base: [ChoiceChip] = !effectiveTabs.isEmpty
             ? effectiveTabs.map { ChoiceChip(id: $0.url, title: $0.title) }
             : fallbackTabs
+        if discussionOnly {
+            if let index = ProductDiscussionTabs.discussionIndex(ids: base.map(\.id), titles: base.map(\.title)) {
+                return [base[index]]
+            }
+            return [fallbackTabs[0]]
+        }
         if !base.contains(where: { isConfigTab(id: $0.id, title: $0.title) }) {
             base.append(ChoiceChip(id: "__specs__", title: "参数"))
         }
@@ -885,7 +910,7 @@ public struct ProductDetailView: View {
             return resolvedChoices(from: effectiveTabs)
         }
         if didResolveProductTabs {
-            return fallbackTabs
+            return resolvedChoices(from: [])
         }
         return []
     }
@@ -901,7 +926,7 @@ public struct ProductDetailView: View {
         if let dynamic = sortOptionsByTab[chip.id], !dynamic.isEmpty {
             return dynamic
         }
-        if chip.title == "讨论" || chip.id == "all_product_feeds" || apiTabs.isEmpty {
+        if discussionOnly || chip.title == "讨论" || chip.id == "all_product_feeds" || apiTabs.isEmpty {
             return fallbackSortOptions
         }
         return []
@@ -922,7 +947,7 @@ public struct ProductDetailView: View {
         let sortOptions: [DiscussionSortDefaults.Option] = options.map { option in
             DiscussionSortDefaults.Option(id: option.id, title: option.title, subtitle: option.subtitle)
         }
-        guard let index = DiscussionSortDefaults.preferredIndex(sortOptions) else { return nil }
+        guard let index = DiscussionSortDefaults.preferredIndex(sortOptions, preference: defaultDiscussionSort) else { return nil }
         return options[index]
     }
 
@@ -935,46 +960,51 @@ public struct ProductDetailView: View {
                 } else {
                     let activeProdIdx = activeChips.firstIndex(where: { $0.id == activeTabID }) ?? 0
                     ZStack(alignment: .top) {
-                        ScrollViewReader { horizontalProxy in
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 0) {
-                                    ForEach(Array(activeChips.enumerated()), id: \.element.id) { idx, chip in
-                                        Group {
-                                            if headerScroll.isTabMounted(chip.id, index: idx, activeIndex: activeProdIdx) {
-                                                productFeedPage(for: chip)
-                                            } else {
-                                                Color.clear
+                        if discussionOnly {
+                            // 不创建横向 ScrollView，竖向阅读与系统内容区返回手势互不争抢。
+                            productFeedPage(for: selectedChip)
+                        } else {
+                            ScrollViewReader { horizontalProxy in
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 0) {
+                                        ForEach(Array(activeChips.enumerated()), id: \.element.id) { idx, chip in
+                                            Group {
+                                                if headerScroll.isTabMounted(chip.id, index: idx, activeIndex: activeProdIdx) {
+                                                    productFeedPage(for: chip)
+                                                } else {
+                                                    Color.clear
+                                                }
                                             }
+                                            .containerRelativeFrame(.horizontal)
+                                            .frame(maxHeight: .infinity)
+                                            .id(chip.id)
                                         }
-                                        .containerRelativeFrame(.horizontal)
-                                        .frame(maxHeight: .infinity)
-                                        .id(chip.id)
+                                    }
+                                    .scrollTargetLayout()
+                                }
+                                .scrollTargetBehavior(.paging)
+                                .scrollPosition(id: $scrolledTabID)
+                                .scrollClipDisabled()
+                                .onAppear {
+                                    var tx = Transaction(animation: nil)
+                                    tx.disablesAnimations = true
+                                    withTransaction(tx) {
+                                        horizontalProxy.scrollTo(activeTabID, anchor: .leading)
                                     }
                                 }
-                                .scrollTargetLayout()
-                            }
-                            .scrollTargetBehavior(.paging)
-                            .scrollPosition(id: $scrolledTabID)
-                            .scrollClipDisabled()
-                            .onAppear {
-                                var tx = Transaction(animation: nil)
-                                tx.disablesAnimations = true
-                                withTransaction(tx) {
-                                    horizontalProxy.scrollTo(activeTabID, anchor: .leading)
+                                .onScrollGeometryChange(for: HorizontalPagerGeometry.self) { geo in
+                                    HorizontalPagerGeometry(
+                                        containerWidth: geo.containerSize.width,
+                                        contentWidth: geo.contentSize.width,
+                                        offsetX: geo.contentOffset.x + geo.contentInsets.leading
+                                    )
+                                } action: { _, pagerGeo in
+                                    pagerAligner.syncIfNeeded(
+                                        geometry: pagerGeo,
+                                        tabIDs: activeChips.map(\.id),
+                                        proxy: horizontalProxy
+                                    ) { scrolledTabID = $0 }
                                 }
-                            }
-                            .onScrollGeometryChange(for: HorizontalPagerGeometry.self) { geo in
-                                HorizontalPagerGeometry(
-                                    containerWidth: geo.containerSize.width,
-                                    contentWidth: geo.contentSize.width,
-                                    offsetX: geo.contentOffset.x + geo.contentInsets.leading
-                                )
-                            } action: { _, pagerGeo in
-                                pagerAligner.syncIfNeeded(
-                                    geometry: pagerGeo,
-                                    tabIDs: activeChips.map(\.id),
-                                    proxy: horizontalProxy
-                                ) { scrolledTabID = $0 }
                             }
                         }
 
@@ -1038,6 +1068,7 @@ public struct ProductDetailView: View {
                 }
             }
             .bottomCategoryWheel(
+                isVisible: !discussionOnly,
                 items: activeChips,
                 selection: selectedChip,
                 titleProvider: \.title,
@@ -1065,8 +1096,8 @@ public struct ProductDetailView: View {
             .toolbar {
                 if let product, showCollapsedNavToolbar {
                     let line1 = [
-                        product.score.isEmpty ? nil : "评分 \(product.score)",
-                        product.priceText.isEmpty ? nil : product.priceText
+                        discussionOnly || product.score.isEmpty ? nil : "评分 \(product.score)",
+                        discussionOnly || product.priceText.isEmpty ? nil : product.priceText
                     ].compactMap { $0 }.joined(separator: " · ")
                     let line2 = "\(Formatting.count(product.followNum)) 关注"
                         + (product.feedNum > 0 ? " · \(Formatting.count(product.feedNum)) 讨论" : "")
@@ -1134,12 +1165,13 @@ public struct ProductDetailView: View {
             }
             .animation(.snappy(duration: 0.24), value: !currentSortOptions.isEmpty)
             .onChange(of: scrolledTabID) { _, newValue in
-                guard !pagerAligner.shouldIgnoreScrolledChange(newValue) else { return }
+                guard !discussionOnly, !pagerAligner.shouldIgnoreScrolledChange(newValue) else { return }
                 if let newValue, newValue != activeTabID {
                     activeTabID = newValue
                 }
             }
             .onChange(of: activeTabID) { _, newValue in
+                guard activeChips.contains(where: { $0.id == newValue }) else { return }
                 headerScroll.switchToTab(newValue)
                 failedTabs.remove(newValue)
                 if scrolledTabID != newValue, pagerAligner.pendingTabID == nil {
@@ -1288,14 +1320,14 @@ public struct ProductDetailView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(product.title).font(.headline)
                     let stats = [
-                        product.score.isEmpty ? nil : "评分 \(product.score)",
+                        discussionOnly || product.score.isEmpty ? nil : "评分 \(product.score)",
                         "\(Formatting.count(product.followNum)) 关注",
                         product.feedNum > 0 ? "\(Formatting.count(product.feedNum)) 讨论" : nil
                     ].compactMap { $0 }.joined(separator: " · ")
                     Text(stats)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    if !product.priceText.isEmpty || !product.releaseTime.isEmpty {
+                    if !discussionOnly && (!product.priceText.isEmpty || !product.releaseTime.isEmpty) {
                         let meta = [product.priceText, product.releaseTime].filter { !$0.isEmpty }.joined(separator: " · ")
                         Text(meta)
                             .font(.caption)
@@ -1322,7 +1354,7 @@ public struct ProductDetailView: View {
                 .disabled(isTogglingFollow)
             }
 
-            if !product.specTags.isEmpty {
+            if !discussionOnly && !product.specTags.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(product.specTags, id: \.self) { tagText in
@@ -1338,7 +1370,7 @@ public struct ProductDetailView: View {
                 .scrollEdgeEffectHidden(true)
             }
 
-            if !product.ratingDimensions.isEmpty {
+            if !discussionOnly && !product.ratingDimensions.isEmpty {
                 VStack(spacing: 5) {
                     ForEach(product.ratingDimensions.prefix(4)) { dim in
                         HStack(spacing: 8) {
@@ -1365,12 +1397,12 @@ public struct ProductDetailView: View {
                 }
             }
 
-            if !product.recommendReason.isEmpty {
+            if !discussionOnly && !product.recommendReason.isEmpty {
                 Text(product.recommendReason)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            if !product.description.isEmpty {
+            if !discussionOnly && !product.description.isEmpty {
                 Text(FeedHTMLParser.plainText(product.description))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -1604,6 +1636,7 @@ public struct ProductDetailView: View {
     }
 
     private func reloadFeeds(for tabID: String, force: Bool) async {
+        guard !discussionOnly || activeChips.contains(where: { $0.id == tabID }) else { return }
         touchProductTab(tabID)
         if !force && (loadedTabs.contains(tabID) || loadingTabs.contains(tabID)) { return }
         let chipTitle = activeChips.first(where: { $0.id == tabID })?.title ?? ""
@@ -1682,6 +1715,7 @@ public struct ProductDetailView: View {
     }
 
     private func loadMore(for tabID: String) async {
+        guard !discussionOnly || activeChips.contains(where: { $0.id == tabID }) else { return }
         let chipTitle = activeChips.first(where: { $0.id == tabID })?.title ?? ""
         guard !isConfigTab(id: tabID, title: chipTitle) else { return }
         guard hasMoreByTab[tabID] != false,
@@ -1787,7 +1821,7 @@ public struct AppDetailView: View {
     @State private var transitionSeed = UUID().uuidString
     @State private var app: AppItem?
     @State private var comments: [HomeFeedRow] = []
-    @State private var sortMode = DiscussionSortDefaults.latestPostID
+    @State private var sortMode = ReadingSortPreference.load(.discussion).sortID
     @State private var hasLoaded = false
     @State private var isLoading = true
     @State private var isLoadingMore = false

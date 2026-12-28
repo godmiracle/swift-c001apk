@@ -106,6 +106,7 @@ public final class FeedDetailViewModel {
 
     public init(feedID: String, initialFeed: FeedItem? = nil) {
         self.feedID = feedID
+        self.sortMode = ReplySortMode(rawValue: ReadingSortPreference.load(.reply).sortID) ?? .datelineDesc
         self.feed = initialFeed
         self.isRefreshingDetail = false
         self.isResolvingInitialDetail = (initialFeed == nil) || (initialFeed?.needsDetailRefresh == true)
