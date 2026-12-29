@@ -241,47 +241,20 @@ enum DiscussionFirstPage {
 
 // MARK: - Topic Detail
 
-/// 单栏目阅读区中明确的横向返回兜底；系统交互转场优先。
-/// 不在多栏目、图片预览或全局导航中抢占分页和纵向刷新。
-private struct SingleColumnReadingReturn: ViewModifier {
-    let enabled: Bool
-    let matchesRoute: (AppRoute) -> Bool
-    @Environment(AppState.self) private var appState
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.layoutDirection) private var layoutDirection
-    @State private var pendingReturn: Task<Void, Never>?
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if enabled {
-            content.simultaneousGesture(
-                DragGesture(minimumDistance: 18, coordinateSpace: .global)
-                    .onEnded { value in
-                        let dx = value.translation.width * (layoutDirection == .rightToLeft ? -1 : 1)
-                        guard dx >= 88, dx > abs(value.translation.height) * 1.6,
-                              pendingReturn == nil,
-                              let route = appState.activeTopRoute, matchesRoute(route) else { return }
-                        let tab = appState.selectedTab
-                        pendingReturn = Task { @MainActor in
-                            defer { pendingReturn = nil }
-                            try? await Task.sleep(for: .milliseconds(300))
-                            guard !Task.isCancelled, appState.selectedTab == tab,
-                                  appState.activeTopRoute == route else { return }
-                            dismiss()
-                        }
-                    }
-            )
-            .onDisappear {
-                pendingReturn?.cancel()
-                pendingReturn = nil
-            }
-        } else {
-            content
-        }
-    }
+/// 系统交互返回优先，释放后仅当原路由和原 Tab 仍在顶层时执行兜底。
+@MainActor
+private func finishReadingReturn(
+    appState: AppState, dismiss: DismissAction, matchesRoute: (AppRoute) -> Bool
+) async {
+    guard let route = appState.activeTopRoute, matchesRoute(route) else { return }
+    let tab = appState.selectedTab
+    try? await Task.sleep(for: .milliseconds(300))
+    guard !Task.isCancelled, appState.selectedTab == tab, appState.activeTopRoute == route else { return }
+    dismiss()
 }
 
 public struct TopicDetailView: View {
+    @Environment(\.dismiss) private var readingDismiss
     public let tag: String
     private let onBoundProduct: @MainActor (String, String) -> Bool
 
@@ -850,10 +823,6 @@ public struct TopicDetailView: View {
                     } else {
                         ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
                             HomeRowRenderer(row: row)
-                                .modifier(SingleColumnReadingReturn(enabled: activeTabs.count <= 1 && isCurrentTab) { route in
-                                    if case let .topic(routeTag, _) = route { return routeTag == tag }
-                                    return false
-                                })
                                 .onAppear {
                                     ImagePipeline.shared.preheatRows(rows, from: idx)
                                     if idx >= rows.count - 8 { Task { await loadMore(for: tabItem) } }
@@ -864,9 +833,16 @@ public struct TopicDetailView: View {
                 .padding(.bottom, 16)
             }
             .background {
-                ActiveContentScrollViewBinder(isActive: isCurrentTab) {
-                    await refreshTopicFeeds(for: tabItem)
-                }
+                ActiveContentScrollViewBinder(
+                    isActive: isCurrentTab,
+                    refreshAction: { await refreshTopicFeeds(for: tabItem) },
+                    returnAction: activeTabs.count <= 1 ? {
+                        await finishReadingReturn(appState: appState, dismiss: readingDismiss) { route in
+                            if case let .topic(routeTag, _) = route { return routeTag == tag }
+                            return false
+                        }
+                    } : nil
+                )
                     .frame(width: 0, height: 0)
                     .allowsHitTesting(false)
             }
@@ -1100,6 +1076,7 @@ public struct TopicDetailView: View {
 // MARK: - Product Detail
 
 public struct ProductDetailView: View {
+    @Environment(\.dismiss) private var readingDismiss
     @Environment(\.readingAppearance) private var readingAppearance
     public let productID: String
     public let initialTitle: String?
@@ -1561,10 +1538,6 @@ public struct ProductDetailView: View {
                     } else {
                         ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
                             HomeRowRenderer(row: row)
-                                .modifier(SingleColumnReadingReturn(enabled: activeChips.count <= 1 && isCurrentTab) { route in
-                                    if case let .product(routeID, _, _) = route { return routeID == productID }
-                                    return false
-                                })
                                 .onAppear {
                                     ImagePipeline.shared.preheatRows(rows, from: idx)
                                     if idx >= rows.count - 8 { Task { await loadMore(for: chip.id) } }
@@ -1575,10 +1548,19 @@ public struct ProductDetailView: View {
                 .padding(.bottom, 16)
             }
             .background {
-                ActiveContentScrollViewBinder(isActive: isCurrentTab) {
-                    guard chip.id == selectedChip.id else { return }
-                    await reloadAll(refreshContent: true)
-                }
+                ActiveContentScrollViewBinder(
+                    isActive: isCurrentTab,
+                    refreshAction: {
+                        guard chip.id == selectedChip.id else { return }
+                        await reloadAll(refreshContent: true)
+                    },
+                    returnAction: activeChips.count <= 1 ? {
+                        await finishReadingReturn(appState: appState, dismiss: readingDismiss) { route in
+                            if case let .product(routeID, _, _) = route { return routeID == productID }
+                            return false
+                        }
+                    } : nil
+                )
                     .frame(width: 0, height: 0)
                     .allowsHitTesting(false)
             }
@@ -2107,6 +2089,7 @@ public struct ProductDetailView: View {
 // MARK: - App Detail
 
 public struct AppDetailView: View {
+    @Environment(\.dismiss) private var readingDismiss
     public let appID: String
     public let initialTitle: String?
 
@@ -2247,6 +2230,16 @@ public struct AppDetailView: View {
                 }
                     .padding(.top, 8)
                     .padding(.bottom, 12)
+                }
+                .background {
+                    ActiveContentScrollViewBinder(isActive: true, returnAction: {
+                        await finishReadingReturn(appState: appState, dismiss: readingDismiss) { route in
+                            if case let .app(routeID, _, _) = route { return routeID == appID }
+                            return false
+                        }
+                    })
+                    .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
                 }
             }
             .onScrollGeometryChange(for: CGFloat.self) { geo in
