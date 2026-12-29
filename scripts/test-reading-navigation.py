@@ -22,10 +22,13 @@ for kind, view, tabs, page in (
     body = discover.split("public struct " + view + ": View {", 1)[1].split("public struct ", 1)[0]
     assert re.search(r"if " + tabs + r"\.count <= 1 \{.*?" + page + r"\(.*?\} else \{.*?ScrollView\(\.horizontal", body, re.S), kind
     assert "isVisible: " + tabs + ".count > 1" in body, kind
-    assert ".refreshable {" in body and ".scrollTargetBehavior(.paging)" in body, kind
+    assert "ActiveContentScrollViewBinder(isActive: isCurrentTab) {" in body and ".scrollTargetBehavior(.paging)" in body, kind
 assert ".refreshable {" in discover.split("public struct AppDetailView: View {", 1)[1].split("public struct ", 1)[0]
 feed = (ROOT / "C001APK/Features/FeedDetail/FeedDetailView.swift").read_text()
 assert ".refreshable {" in feed
+binder = (ROOT / "C001APK/Components/FloatingTabStrip.swift").read_text()
+assert "scrollView.refreshControl = control" in binder and "sender?.endRefreshing()" in binder
+assert "await refreshTopicFeeds(for: tabItem)" in discover
 assert "await reloadAll(refreshContent: true)" in discover
 assert "refreshContent && resolved.contains(where:" in discover
 assert "await reloadFeeds(for: activeTabID, force: refreshContent)" in discover

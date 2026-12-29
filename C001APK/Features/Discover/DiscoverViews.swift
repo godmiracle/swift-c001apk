@@ -241,6 +241,46 @@ enum DiscussionFirstPage {
 
 // MARK: - Topic Detail
 
+/// 单栏目阅读区中明确的横向返回兜底；系统交互转场优先。
+/// 不在多栏目、图片预览或全局导航中抢占分页和纵向刷新。
+private struct SingleColumnReadingReturn: ViewModifier {
+    let enabled: Bool
+    let matchesRoute: (AppRoute) -> Bool
+    @Environment(AppState.self) private var appState
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.layoutDirection) private var layoutDirection
+    @State private var pendingReturn: Task<Void, Never>?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content.simultaneousGesture(
+                DragGesture(minimumDistance: 18, coordinateSpace: .global)
+                    .onEnded { value in
+                        let dx = value.translation.width * (layoutDirection == .rightToLeft ? -1 : 1)
+                        guard dx >= 88, dx > abs(value.translation.height) * 1.6,
+                              pendingReturn == nil,
+                              let route = appState.activeTopRoute, matchesRoute(route) else { return }
+                        let tab = appState.selectedTab
+                        pendingReturn = Task { @MainActor in
+                            defer { pendingReturn = nil }
+                            try? await Task.sleep(for: .milliseconds(300))
+                            guard !Task.isCancelled, appState.selectedTab == tab,
+                                  appState.activeTopRoute == route else { return }
+                            dismiss()
+                        }
+                    }
+            )
+            .onDisappear {
+                pendingReturn?.cancel()
+                pendingReturn = nil
+            }
+        } else {
+            content
+        }
+    }
+}
+
 public struct TopicDetailView: View {
     public let tag: String
     private let onBoundProduct: @MainActor (String, String) -> Bool
@@ -810,6 +850,10 @@ public struct TopicDetailView: View {
                     } else {
                         ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
                             HomeRowRenderer(row: row)
+                                .modifier(SingleColumnReadingReturn(enabled: activeTabs.count <= 1 && isCurrentTab) { route in
+                                    if case let .topic(routeTag, _) = route { return routeTag == tag }
+                                    return false
+                                })
                                 .onAppear {
                                     ImagePipeline.shared.preheatRows(rows, from: idx)
                                     if idx >= rows.count - 8 { Task { await loadMore(for: tabItem) } }
@@ -820,7 +864,9 @@ public struct TopicDetailView: View {
                 .padding(.bottom, 16)
             }
             .background {
-                ActiveContentScrollViewBinder(isActive: isCurrentTab)
+                ActiveContentScrollViewBinder(isActive: isCurrentTab) {
+                    await refreshTopicFeeds(for: tabItem)
+                }
                     .frame(width: 0, height: 0)
                     .allowsHitTesting(false)
             }
@@ -839,24 +885,26 @@ public struct TopicDetailView: View {
                   !failedTabs.contains(tabItem.id) else { return }
             Task { await reloadFeeds(for: tabItem, force: false) }
         }
-        .refreshable {
-            if var fetched = try? await API.topicDetail(tag: tag) {
-                if !fetched.isFollowed && (topic?.isFollowed == true || appState.isEntityKnownFollowed(kind: "topic", keys: [fetched.id, tag, fetched.title])) {
-                    fetched.isFollowed = true
-                }
-                appState.cacheTopicDetail(fetched, forTag: tag)
-                guard !Task.isCancelled else { return }
-                confirmedBindingID = TopicReadingDestinationPolicy.boundProductID(fetched.bindProductID)
-                topic = appState.cachedTopicDetail(tag: tag) ?? fetched
+    }
+
+    private func refreshTopicFeeds(for tabItem: HomeSection) async {
+        guard tabItem.id == selectedTabItem.id else { return }
+        if var fetched = try? await API.topicDetail(tag: tag) {
+            if !fetched.isFollowed && (topic?.isFollowed == true || appState.isEntityKnownFollowed(kind: "topic", keys: [fetched.id, tag, fetched.title])) {
+                fetched.isFollowed = true
             }
+            appState.cacheTopicDetail(fetched, forTag: tag)
             guard !Task.isCancelled else { return }
-            let target = activeTabs.first(where: { $0.id == tabItem.id }) ?? selectedTabItem
-            if target.id != activeTabID {
-                activeTabID = target.id
-                scrolledTabID = target.id
-            }
-            await reloadFeeds(for: target, force: true)
+            confirmedBindingID = TopicReadingDestinationPolicy.boundProductID(fetched.bindProductID)
+            topic = appState.cachedTopicDetail(tag: tag) ?? fetched
         }
+        guard !Task.isCancelled else { return }
+        let target = activeTabs.first(where: { $0.id == tabItem.id }) ?? selectedTabItem
+        if target.id != activeTabID {
+            activeTabID = target.id
+            scrolledTabID = target.id
+        }
+        await reloadFeeds(for: target, force: true)
     }
 
     private func topicNavLines(_ topic: TopicItem) -> (primary: String, secondary: String) {
@@ -1513,6 +1561,10 @@ public struct ProductDetailView: View {
                     } else {
                         ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
                             HomeRowRenderer(row: row)
+                                .modifier(SingleColumnReadingReturn(enabled: activeChips.count <= 1 && isCurrentTab) { route in
+                                    if case let .product(routeID, _, _) = route { return routeID == productID }
+                                    return false
+                                })
                                 .onAppear {
                                     ImagePipeline.shared.preheatRows(rows, from: idx)
                                     if idx >= rows.count - 8 { Task { await loadMore(for: chip.id) } }
@@ -1523,7 +1575,10 @@ public struct ProductDetailView: View {
                 .padding(.bottom, 16)
             }
             .background {
-                ActiveContentScrollViewBinder(isActive: isCurrentTab)
+                ActiveContentScrollViewBinder(isActive: isCurrentTab) {
+                    guard chip.id == selectedChip.id else { return }
+                    await reloadAll(refreshContent: true)
+                }
                     .frame(width: 0, height: 0)
                     .allowsHitTesting(false)
             }
@@ -1541,10 +1596,6 @@ public struct ProductDetailView: View {
                   !loadingTabs.contains(chip.id),
                   !failedTabs.contains(chip.id) else { return }
             Task { await reloadFeeds(for: chip.id, force: false) }
-        }
-        .refreshable {
-            // 下拉应刷新正在阅读的列表，而不只是重新加载设备头部。
-            await reloadAll(refreshContent: true)
         }
     }
 
@@ -1819,6 +1870,7 @@ public struct ProductDetailView: View {
     private func reloadAll(refreshContent: Bool = false) async {
         isLoadingHeader = true
         var detail = try? await API.productDetail(id: productID)
+        guard !Task.isCancelled else { isLoadingHeader = false; return }
         if var fetched = detail {
             if !fetched.isFollowed && (product?.isFollowed == true || appState.isEntityKnownFollowed(kind: "product", keys: [productID, fetched.id, fetched.title])) {
                 fetched.isFollowed = true

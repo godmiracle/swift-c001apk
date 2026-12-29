@@ -2827,9 +2827,11 @@ public final class HorizontalPagerAligner {
 /// always tracks the currently active tab's vertical scroll view.
 public struct ActiveContentScrollViewBinder: UIViewControllerRepresentable {
     public let isActive: Bool
+    private let refreshAction: (@MainActor () async -> Void)?
 
-    public init(isActive: Bool) {
+    public init(isActive: Bool, refreshAction: (@MainActor () async -> Void)? = nil) {
         self.isActive = isActive
+        self.refreshAction = refreshAction
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -2840,7 +2842,7 @@ public struct ActiveContentScrollViewBinder: UIViewControllerRepresentable {
         let controller = BinderViewController()
         controller.onLayoutOrAppear = { [weak coordinator = context.coordinator, weak controller] in
             guard let controller else { return }
-            coordinator?.sync(from: controller, isActive: isActive)
+            coordinator?.sync(from: controller, isActive: isActive, refreshAction: refreshAction)
         }
         return controller
     }
@@ -2848,22 +2850,86 @@ public struct ActiveContentScrollViewBinder: UIViewControllerRepresentable {
     public func updateUIViewController(_ uiViewController: BinderViewController, context: Context) {
         uiViewController.onLayoutOrAppear = { [weak coordinator = context.coordinator, weak uiViewController] in
             guard let uiViewController else { return }
-            coordinator?.sync(from: uiViewController, isActive: isActive)
+            coordinator?.sync(from: uiViewController, isActive: isActive, refreshAction: refreshAction)
         }
-        context.coordinator.sync(from: uiViewController, isActive: isActive)
+        context.coordinator.sync(from: uiViewController, isActive: isActive, refreshAction: refreshAction)
+    }
+
+    public static func dismantleUIViewController(_ uiViewController: BinderViewController, coordinator: Coordinator) {
+        uiViewController.onLayoutOrAppear = nil
+        coordinator.detachRefresh()
     }
 
     @MainActor
-    public final class Coordinator {
-        func sync(from vc: UIViewController, isActive: Bool) {
+    public final class Coordinator: NSObject {
+        private weak var refreshScrollView: UIScrollView?
+        private var ownedRefreshControl: UIRefreshControl?
+        private var refreshAction: (@MainActor () async -> Void)?
+        private var refreshTask: Task<Void, Never>?
+        private var refreshGeneration: UInt64 = 0
+
+        func sync(from vc: UIViewController, isActive: Bool, refreshAction: (@MainActor () async -> Void)?) {
             guard let scrollView = enclosingVerticalScrollView(for: vc.view) else { return }
             scrollView.scrollsToTop = isActive
+            // 带悬浮头部的阅读页使用系统 UIRefreshControl 绑定实际纵向列表，
+            // 避免嵌套 SwiftUI 横向分页时刷新动作无法挂到当前滚动容器。
+            if isActive, let refreshAction {
+                self.refreshAction = refreshAction
+                if refreshScrollView !== scrollView {
+                    detachRefresh()
+                    self.refreshAction = refreshAction
+                    refreshScrollView = scrollView
+                }
+                if ownedRefreshControl == nil, scrollView.refreshControl == nil {
+                    let control = UIRefreshControl()
+                    control.addTarget(self, action: #selector(refreshRequested(_:)), for: .valueChanged)
+                    ownedRefreshControl = control
+                    scrollView.refreshControl = control
+                    scrollView.alwaysBounceVertical = true
+                } else if let control = ownedRefreshControl, scrollView.refreshControl == nil {
+                    scrollView.refreshControl = control
+                }
+            } else if ownedRefreshControl != nil {
+                detachRefresh()
+            }
+
 
             if isActive, let navChild = enclosingNavigationChild(for: vc) {
                 if navChild.contentScrollView(for: .bottom) !== scrollView {
                     navChild.setContentScrollView(scrollView, for: .bottom)
                 }
             }
+        }
+
+        @objc private func refreshRequested(_ sender: UIRefreshControl) {
+            guard refreshTask == nil, let refreshAction else {
+                if refreshTask == nil { sender.endRefreshing() }
+                return
+            }
+            refreshGeneration &+= 1
+            let generation = refreshGeneration
+            refreshTask = Task { @MainActor [weak self, weak sender] in
+                await refreshAction()
+                guard let self, self.refreshGeneration == generation else { return }
+                sender?.endRefreshing()
+                self.refreshTask = nil
+            }
+        }
+
+        func detachRefresh() {
+            refreshGeneration &+= 1
+            refreshTask?.cancel()
+            refreshTask = nil
+            if let control = ownedRefreshControl {
+                control.endRefreshing()
+                if refreshScrollView?.refreshControl === control {
+                    refreshScrollView?.refreshControl = nil
+                }
+                control.removeTarget(self, action: #selector(refreshRequested(_:)), for: .valueChanged)
+            }
+            ownedRefreshControl = nil
+            refreshScrollView = nil
+            refreshAction = nil
         }
 
         private func enclosingVerticalScrollView(for view: UIView?) -> UIScrollView? {
