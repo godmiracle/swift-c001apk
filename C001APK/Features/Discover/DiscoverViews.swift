@@ -383,7 +383,8 @@ public struct TopicDetailView: View {
                 } else {
                     let activeTopicIdx = activeTabs.firstIndex(where: { $0.id == activeTabID }) ?? 0
                     ZStack(alignment: .top) {
-                        if usesPureDiscussion {
+                        if activeTabs.count <= 1 {
+                            // 只有一个实际栏目时无需横向分页，避免抢占中间右滑返回。
                             topicFeedScrollPage(for: selectedTabItem)
                         } else {
                             ScrollViewReader { horizontalProxy in
@@ -469,7 +470,7 @@ public struct TopicDetailView: View {
                 }
             }
             .bottomCategoryWheel(
-                isVisible: !usesPureDiscussion,
+                isVisible: activeTabs.count > 1,
                 items: activeTabs,
                 selection: selectedTabItem,
                 titleProvider: \.title,
@@ -1200,7 +1201,7 @@ public struct ProductDetailView: View {
                 } else {
                     let activeProdIdx = activeChips.firstIndex(where: { $0.id == activeTabID }) ?? 0
                     ZStack(alignment: .top) {
-                        if discussionOnly {
+                        if activeChips.count <= 1 {
                             // 不创建横向 ScrollView，竖向阅读与系统内容区返回手势互不争抢。
                             productFeedPage(for: selectedChip)
                         } else {
@@ -1308,7 +1309,7 @@ public struct ProductDetailView: View {
                 }
             }
             .bottomCategoryWheel(
-                isVisible: !discussionOnly,
+                isVisible: activeChips.count > 1,
                 items: activeChips,
                 selection: selectedChip,
                 titleProvider: \.title,
@@ -1542,7 +1543,8 @@ public struct ProductDetailView: View {
             Task { await reloadFeeds(for: chip.id, force: false) }
         }
         .refreshable {
-            await reloadAll()
+            // 下拉应刷新正在阅读的列表，而不只是重新加载设备头部。
+            await reloadAll(refreshContent: true)
         }
     }
 
@@ -1814,7 +1816,7 @@ public struct ProductDetailView: View {
         .padding(.vertical, 3)
     }
 
-    private func reloadAll() async {
+    private func reloadAll(refreshContent: Bool = false) async {
         isLoadingHeader = true
         var detail = try? await API.productDetail(id: productID)
         if var fetched = detail {
@@ -1845,7 +1847,9 @@ public struct ProductDetailView: View {
             }
         }
         let resolved = resolvedChoices(from: apiTabs)
-        let targetID = preferredInitialTabID(from: resolved)
+        // 刷新时保留当前有效栏目；仅首次进入或栏目消失时重新选择。
+        let targetID = refreshContent && resolved.contains(where: { $0.id == activeTabID })
+            ? activeTabID : preferredInitialTabID(from: resolved)
         if let targetID {
             let needsAlign = !didResolveProductTabs || activeTabID != targetID
             if needsAlign {
@@ -1856,8 +1860,8 @@ public struct ProductDetailView: View {
         }
         didResolveProductTabs = true
         headerScroll.activateInitialTab(activeTabID, replacingPlaceholder: true)
-        if !loadedTabs.contains(activeTabID) && !loadingTabs.contains(activeTabID) {
-            await reloadFeeds(for: activeTabID, force: false)
+        if !loadingTabs.contains(activeTabID) && (refreshContent || !loadedTabs.contains(activeTabID)) {
+            await reloadFeeds(for: activeTabID, force: refreshContent)
         }
     }
 
