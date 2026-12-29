@@ -241,7 +241,20 @@ enum DiscussionFirstPage {
 
 // MARK: - Topic Detail
 
+/// 系统交互返回优先，释放后仅当原路由和原 Tab 仍在顶层时执行兜底。
+@MainActor
+private func finishReadingReturn(
+    appState: AppState, dismiss: DismissAction, matchesRoute: (AppRoute) -> Bool
+) async {
+    guard let route = appState.activeTopRoute, matchesRoute(route) else { return }
+    let tab = appState.selectedTab
+    try? await Task.sleep(for: .milliseconds(300))
+    guard !Task.isCancelled, appState.selectedTab == tab, appState.activeTopRoute == route else { return }
+    dismiss()
+}
+
 public struct TopicDetailView: View {
+    @Environment(\.dismiss) private var readingDismiss
     public let tag: String
     private let onBoundProduct: @MainActor (String, String) -> Bool
 
@@ -383,7 +396,8 @@ public struct TopicDetailView: View {
                 } else {
                     let activeTopicIdx = activeTabs.firstIndex(where: { $0.id == activeTabID }) ?? 0
                     ZStack(alignment: .top) {
-                        if usesPureDiscussion {
+                        if activeTabs.count <= 1 {
+                            // 只有一个实际栏目时无需横向分页，避免抢占中间右滑返回。
                             topicFeedScrollPage(for: selectedTabItem)
                         } else {
                             ScrollViewReader { horizontalProxy in
@@ -469,7 +483,7 @@ public struct TopicDetailView: View {
                 }
             }
             .bottomCategoryWheel(
-                isVisible: !usesPureDiscussion,
+                isVisible: activeTabs.count > 1,
                 items: activeTabs,
                 selection: selectedTabItem,
                 titleProvider: \.title,
@@ -819,7 +833,16 @@ public struct TopicDetailView: View {
                 .padding(.bottom, 16)
             }
             .background {
-                ActiveContentScrollViewBinder(isActive: isCurrentTab)
+                ActiveContentScrollViewBinder(
+                    isActive: isCurrentTab,
+                    refreshAction: { await refreshTopicFeeds(for: tabItem) },
+                    returnAction: activeTabs.count <= 1 ? {
+                        await finishReadingReturn(appState: appState, dismiss: readingDismiss) { route in
+                            if case let .topic(routeTag, _) = route { return routeTag == tag }
+                            return false
+                        }
+                    } : nil
+                )
                     .frame(width: 0, height: 0)
                     .allowsHitTesting(false)
             }
@@ -838,24 +861,26 @@ public struct TopicDetailView: View {
                   !failedTabs.contains(tabItem.id) else { return }
             Task { await reloadFeeds(for: tabItem, force: false) }
         }
-        .refreshable {
-            if var fetched = try? await API.topicDetail(tag: tag) {
-                if !fetched.isFollowed && (topic?.isFollowed == true || appState.isEntityKnownFollowed(kind: "topic", keys: [fetched.id, tag, fetched.title])) {
-                    fetched.isFollowed = true
-                }
-                appState.cacheTopicDetail(fetched, forTag: tag)
-                guard !Task.isCancelled else { return }
-                confirmedBindingID = TopicReadingDestinationPolicy.boundProductID(fetched.bindProductID)
-                topic = appState.cachedTopicDetail(tag: tag) ?? fetched
+    }
+
+    private func refreshTopicFeeds(for tabItem: HomeSection) async {
+        guard tabItem.id == selectedTabItem.id else { return }
+        if var fetched = try? await API.topicDetail(tag: tag) {
+            if !fetched.isFollowed && (topic?.isFollowed == true || appState.isEntityKnownFollowed(kind: "topic", keys: [fetched.id, tag, fetched.title])) {
+                fetched.isFollowed = true
             }
+            appState.cacheTopicDetail(fetched, forTag: tag)
             guard !Task.isCancelled else { return }
-            let target = activeTabs.first(where: { $0.id == tabItem.id }) ?? selectedTabItem
-            if target.id != activeTabID {
-                activeTabID = target.id
-                scrolledTabID = target.id
-            }
-            await reloadFeeds(for: target, force: true)
+            confirmedBindingID = TopicReadingDestinationPolicy.boundProductID(fetched.bindProductID)
+            topic = appState.cachedTopicDetail(tag: tag) ?? fetched
         }
+        guard !Task.isCancelled else { return }
+        let target = activeTabs.first(where: { $0.id == tabItem.id }) ?? selectedTabItem
+        if target.id != activeTabID {
+            activeTabID = target.id
+            scrolledTabID = target.id
+        }
+        await reloadFeeds(for: target, force: true)
     }
 
     private func topicNavLines(_ topic: TopicItem) -> (primary: String, secondary: String) {
@@ -1051,6 +1076,7 @@ public struct TopicDetailView: View {
 // MARK: - Product Detail
 
 public struct ProductDetailView: View {
+    @Environment(\.dismiss) private var readingDismiss
     @Environment(\.readingAppearance) private var readingAppearance
     public let productID: String
     public let initialTitle: String?
@@ -1200,7 +1226,7 @@ public struct ProductDetailView: View {
                 } else {
                     let activeProdIdx = activeChips.firstIndex(where: { $0.id == activeTabID }) ?? 0
                     ZStack(alignment: .top) {
-                        if discussionOnly {
+                        if activeChips.count <= 1 {
                             // 不创建横向 ScrollView，竖向阅读与系统内容区返回手势互不争抢。
                             productFeedPage(for: selectedChip)
                         } else {
@@ -1308,7 +1334,7 @@ public struct ProductDetailView: View {
                 }
             }
             .bottomCategoryWheel(
-                isVisible: !discussionOnly,
+                isVisible: activeChips.count > 1,
                 items: activeChips,
                 selection: selectedChip,
                 titleProvider: \.title,
@@ -1522,7 +1548,19 @@ public struct ProductDetailView: View {
                 .padding(.bottom, 16)
             }
             .background {
-                ActiveContentScrollViewBinder(isActive: isCurrentTab)
+                ActiveContentScrollViewBinder(
+                    isActive: isCurrentTab,
+                    refreshAction: {
+                        guard chip.id == selectedChip.id else { return }
+                        await reloadAll(refreshContent: true)
+                    },
+                    returnAction: activeChips.count <= 1 ? {
+                        await finishReadingReturn(appState: appState, dismiss: readingDismiss) { route in
+                            if case let .product(routeID, _, _) = route { return routeID == productID }
+                            return false
+                        }
+                    } : nil
+                )
                     .frame(width: 0, height: 0)
                     .allowsHitTesting(false)
             }
@@ -1540,9 +1578,6 @@ public struct ProductDetailView: View {
                   !loadingTabs.contains(chip.id),
                   !failedTabs.contains(chip.id) else { return }
             Task { await reloadFeeds(for: chip.id, force: false) }
-        }
-        .refreshable {
-            await reloadAll()
         }
     }
 
@@ -1814,9 +1849,10 @@ public struct ProductDetailView: View {
         .padding(.vertical, 3)
     }
 
-    private func reloadAll() async {
+    private func reloadAll(refreshContent: Bool = false) async {
         isLoadingHeader = true
         var detail = try? await API.productDetail(id: productID)
+        guard !Task.isCancelled else { isLoadingHeader = false; return }
         if var fetched = detail {
             if !fetched.isFollowed && (product?.isFollowed == true || appState.isEntityKnownFollowed(kind: "product", keys: [productID, fetched.id, fetched.title])) {
                 fetched.isFollowed = true
@@ -1845,7 +1881,9 @@ public struct ProductDetailView: View {
             }
         }
         let resolved = resolvedChoices(from: apiTabs)
-        let targetID = preferredInitialTabID(from: resolved)
+        // 刷新时保留当前有效栏目；仅首次进入或栏目消失时重新选择。
+        let targetID = refreshContent && resolved.contains(where: { $0.id == activeTabID })
+            ? activeTabID : preferredInitialTabID(from: resolved)
         if let targetID {
             let needsAlign = !didResolveProductTabs || activeTabID != targetID
             if needsAlign {
@@ -1856,8 +1894,8 @@ public struct ProductDetailView: View {
         }
         didResolveProductTabs = true
         headerScroll.activateInitialTab(activeTabID, replacingPlaceholder: true)
-        if !loadedTabs.contains(activeTabID) && !loadingTabs.contains(activeTabID) {
-            await reloadFeeds(for: activeTabID, force: false)
+        if !loadingTabs.contains(activeTabID) && (refreshContent || !loadedTabs.contains(activeTabID)) {
+            await reloadFeeds(for: activeTabID, force: refreshContent)
         }
     }
 
@@ -2051,6 +2089,7 @@ public struct ProductDetailView: View {
 // MARK: - App Detail
 
 public struct AppDetailView: View {
+    @Environment(\.dismiss) private var readingDismiss
     public let appID: String
     public let initialTitle: String?
 
@@ -2191,6 +2230,16 @@ public struct AppDetailView: View {
                 }
                     .padding(.top, 8)
                     .padding(.bottom, 12)
+                }
+                .background {
+                    ActiveContentScrollViewBinder(isActive: true, returnAction: {
+                        await finishReadingReturn(appState: appState, dismiss: readingDismiss) { route in
+                            if case let .app(routeID, _, _) = route { return routeID == appID }
+                            return false
+                        }
+                    })
+                    .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
                 }
             }
             .onScrollGeometryChange(for: CGFloat.self) { geo in

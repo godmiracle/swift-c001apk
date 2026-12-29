@@ -236,7 +236,6 @@ public struct RootTabView: View {
 }
 
 public struct AppRouteDestinationView: View {
-    @Environment(AppState.self) private var appState
     public let route: AppRoute
     public let zoomNamespace: Namespace.ID?
     private let navigationPath: Binding<[AppRoute]>?
@@ -275,18 +274,17 @@ public struct AppRouteDestinationView: View {
             UserDetailView(uid: uid, initialUsername: initialUsername, initialAvatar: initialAvatar, initialTab: initialTab)
                 .c001NativeTopBar()
                 .applyZoomTransition(sourceID: transitionID, in: zoomNamespace)
-        case let .topic(tag, transitionID):
+        case let .topic(tag, _):
+            // 与帖子详情保持一致：阅读页不使用 Zoom 退场手势抢占下拉刷新。
+            // 所有入口和纯讨论开关均采用原生 NavigationStack 转场。
             TopicDetailView(tag: tag, onBoundProduct: replaceBoundTopic)
                 .c001NativeTopBar()
-                .applyZoomTransition(sourceID: appState.settings.topicDiscussionOnly ? nil : transitionID, in: zoomNamespace)
-        case let .product(id, initialTitle, transitionID):
+        case let .product(id, initialTitle, _):
             ProductDetailView(productID: id, initialTitle: initialTitle)
                 .c001NativeTopBar()
-                .applyZoomTransition(sourceID: appState.settings.productDiscussionOnly ? nil : transitionID, in: zoomNamespace)
-        case let .app(id, initialTitle, transitionID):
+        case let .app(id, initialTitle, _):
             AppDetailView(appID: id, initialTitle: initialTitle)
                 .c001NativeTopBar()
-                .applyZoomTransition(sourceID: transitionID, in: zoomNamespace)
         case let .collection(id, initialTitle, transitionID):
             CollectionDetailView(collectionID: id, initialTitle: initialTitle)
                 .c001NativeTopBar()

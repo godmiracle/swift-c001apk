@@ -2827,9 +2827,17 @@ public final class HorizontalPagerAligner {
 /// always tracks the currently active tab's vertical scroll view.
 public struct ActiveContentScrollViewBinder: UIViewControllerRepresentable {
     public let isActive: Bool
+    private let refreshAction: (@MainActor () async -> Void)?
+    private let returnAction: (@MainActor () async -> Void)?
 
-    public init(isActive: Bool) {
+    public init(
+        isActive: Bool,
+        refreshAction: (@MainActor () async -> Void)? = nil,
+        returnAction: (@MainActor () async -> Void)? = nil
+    ) {
         self.isActive = isActive
+        self.refreshAction = refreshAction
+        self.returnAction = returnAction
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -2840,7 +2848,7 @@ public struct ActiveContentScrollViewBinder: UIViewControllerRepresentable {
         let controller = BinderViewController()
         controller.onLayoutOrAppear = { [weak coordinator = context.coordinator, weak controller] in
             guard let controller else { return }
-            coordinator?.sync(from: controller, isActive: isActive)
+            coordinator?.sync(from: controller, isActive: isActive, refreshAction: refreshAction, returnAction: returnAction)
         }
         return controller
     }
@@ -2848,22 +2856,157 @@ public struct ActiveContentScrollViewBinder: UIViewControllerRepresentable {
     public func updateUIViewController(_ uiViewController: BinderViewController, context: Context) {
         uiViewController.onLayoutOrAppear = { [weak coordinator = context.coordinator, weak uiViewController] in
             guard let uiViewController else { return }
-            coordinator?.sync(from: uiViewController, isActive: isActive)
+            coordinator?.sync(from: uiViewController, isActive: isActive, refreshAction: refreshAction, returnAction: returnAction)
         }
-        context.coordinator.sync(from: uiViewController, isActive: isActive)
+        context.coordinator.sync(from: uiViewController, isActive: isActive, refreshAction: refreshAction, returnAction: returnAction)
+    }
+
+    public static func dismantleUIViewController(_ uiViewController: BinderViewController, coordinator: Coordinator) {
+        uiViewController.onLayoutOrAppear = nil
+        coordinator.detachRefresh()
+        coordinator.detachReturn()
     }
 
     @MainActor
-    public final class Coordinator {
-        func sync(from vc: UIViewController, isActive: Bool) {
+    public final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        private weak var refreshScrollView: UIScrollView?
+        private var ownedRefreshControl: UIRefreshControl?
+        private var refreshAction: (@MainActor () async -> Void)?
+        private var refreshTask: Task<Void, Never>?
+        private var refreshGeneration: UInt64 = 0
+
+        private weak var returnScrollView: UIScrollView?
+        private var returnPan: UIPanGestureRecognizer?
+        private var returnAction: (@MainActor () async -> Void)?
+        private var returnTask: Task<Void, Never>?
+        private var returnGeneration: UInt64 = 0
+
+        func sync(
+            from vc: UIViewController, isActive: Bool,
+            refreshAction: (@MainActor () async -> Void)?,
+            returnAction: (@MainActor () async -> Void)?
+        ) {
             guard let scrollView = enclosingVerticalScrollView(for: vc.view) else { return }
             scrollView.scrollsToTop = isActive
+            // 带悬浮头部的阅读页使用系统 UIRefreshControl 绑定实际纵向列表，
+            // 避免嵌套 SwiftUI 横向分页时刷新动作无法挂到当前滚动容器。
+            if isActive, let refreshAction {
+                self.refreshAction = refreshAction
+                if refreshScrollView !== scrollView {
+                    detachRefresh()
+                    self.refreshAction = refreshAction
+                    refreshScrollView = scrollView
+                }
+                if ownedRefreshControl == nil, scrollView.refreshControl == nil {
+                    let control = UIRefreshControl()
+                    control.addTarget(self, action: #selector(refreshRequested(_:)), for: .valueChanged)
+                    ownedRefreshControl = control
+                    scrollView.refreshControl = control
+                    scrollView.alwaysBounceVertical = true
+                } else if let control = ownedRefreshControl, scrollView.refreshControl == nil {
+                    scrollView.refreshControl = control
+                }
+            } else if ownedRefreshControl != nil {
+                detachRefresh()
+            }
+
+
+            if isActive, let returnAction {
+                if returnScrollView !== scrollView {
+                    detachReturn()
+                    returnScrollView = scrollView
+                }
+                self.returnAction = returnAction
+                if returnPan == nil {
+                    let pan = UIPanGestureRecognizer(target: self, action: #selector(returnRequested(_:)))
+                    pan.delegate = self
+                    pan.cancelsTouchesInView = false
+                    pan.maximumNumberOfTouches = 1
+                    scrollView.addGestureRecognizer(pan)
+                    returnPan = pan
+                }
+            } else if returnPan != nil {
+                detachReturn()
+            }
 
             if isActive, let navChild = enclosingNavigationChild(for: vc) {
                 if navChild.contentScrollView(for: .bottom) !== scrollView {
                     navChild.setContentScrollView(scrollView, for: .bottom)
                 }
             }
+        }
+
+        @objc private func refreshRequested(_ sender: UIRefreshControl) {
+            guard refreshTask == nil, let refreshAction else {
+                if refreshTask == nil { sender.endRefreshing() }
+                return
+            }
+            refreshGeneration &+= 1
+            let generation = refreshGeneration
+            refreshTask = Task { @MainActor [weak self, weak sender] in
+                await refreshAction()
+                guard let self, self.refreshGeneration == generation else { return }
+                sender?.endRefreshing()
+                self.refreshTask = nil
+            }
+        }
+
+        func detachRefresh() {
+            refreshGeneration &+= 1
+            refreshTask?.cancel()
+            refreshTask = nil
+            if let control = ownedRefreshControl {
+                control.endRefreshing()
+                if refreshScrollView?.refreshControl === control {
+                    refreshScrollView?.refreshControl = nil
+                }
+                control.removeTarget(self, action: #selector(refreshRequested(_:)), for: .valueChanged)
+            }
+            ownedRefreshControl = nil
+            refreshScrollView = nil
+            refreshAction = nil
+        }
+
+        // 只在明显的右向拖拽开始时参与竞争；纵向手势不进入识别状态，
+        // 因而不会拉走 UIRefreshControl 或原生纵向滚动。
+        public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = returnPan, gestureRecognizer === pan,
+                  let scrollView = returnScrollView, returnTask == nil else { return false }
+            let velocity = pan.velocity(in: scrollView)
+            let dx = velocity.x * (scrollView.effectiveUserInterfaceLayoutDirection == .rightToLeft ? -1 : 1)
+            return dx > 0 && dx > abs(velocity.y) * 1.6
+        }
+
+        public func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            gestureRecognizer === returnPan || otherGestureRecognizer === returnPan
+        }
+
+        @objc private func returnRequested(_ pan: UIPanGestureRecognizer) {
+            guard pan.state == .ended, returnTask == nil,
+                  let scrollView = returnScrollView, let returnAction else { return }
+            let translation = pan.translation(in: scrollView)
+            let dx = translation.x * (scrollView.effectiveUserInterfaceLayoutDirection == .rightToLeft ? -1 : 1)
+            guard dx >= 88, dx > abs(translation.y) * 1.6 else { return }
+            returnGeneration &+= 1
+            let generation = returnGeneration
+            returnTask = Task { @MainActor [weak self] in
+                await returnAction()
+                guard let self, self.returnGeneration == generation else { return }
+                self.returnTask = nil
+            }
+        }
+
+        func detachReturn() {
+            returnGeneration &+= 1
+            returnTask?.cancel()
+            returnTask = nil
+            if let pan = returnPan { returnScrollView?.removeGestureRecognizer(pan) }
+            returnPan = nil
+            returnScrollView = nil
+            returnAction = nil
         }
 
         private func enclosingVerticalScrollView(for view: UIView?) -> UIScrollView? {
